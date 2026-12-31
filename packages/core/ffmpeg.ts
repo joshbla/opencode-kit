@@ -1,6 +1,6 @@
 // Bounded, abort-safe child-process execution primitives for ffmpeg/ffprobe and similar media tools.
 // Every primitive settles only after child close so callers can safely clean up temp files after abort or failure.
-import { spawn, type ChildProcessByStdio } from "node:child_process"
+import { execFile, spawn, type ChildProcess, type ChildProcessByStdio } from "node:child_process"
 import { basename } from "node:path"
 import type { Readable } from "node:stream"
 
@@ -131,6 +131,26 @@ export function mediaExitError(binary: string, stderr: string, exit: MediaProces
   })
 }
 
+const TASKKILL_TIMEOUT_MS = 5000
+
+type TaskkillRunner = (args: readonly string[], done: (error: unknown) => void) => void
+
+const runTaskkill: TaskkillRunner = (args, done) => {
+  execFile("taskkill", [...args], { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }, error => done(error))
+}
+
+/**
+ * Ends a Windows process and its descendants, which `child.kill` alone would leave running with the output pipes open.
+ * The child is killed on its own only when taskkill fails, because the tree cannot be found once its root is gone.
+ */
+export function killWindowsProcessTree(child: Pick<ChildProcess, "pid" | "kill">, taskkill: TaskkillRunner = runTaskkill): void {
+  if (child.pid === undefined) return
+  taskkill(["/PID", String(child.pid), "/T", "/F"], error => {
+    if (error === null) return
+    try { child.kill("SIGKILL") } catch {}
+  })
+}
+
 /**
  * Spawns a media subprocess with shared abort, timeout, SIGTERM -> SIGKILL escalation, and close-only settlement.
  * Leaves `stdout` and `stderr` unconsumed so callers (such as binary frame/timestamp synchronizers) can attach
@@ -181,6 +201,11 @@ export function spawnMediaProcess(
   const terminate = () => {
     if (terminating || exited || closed || child.pid === undefined) return
     terminating = true
+    // Windows has no graceful signal, so there is no grace period to wait out.
+    if (process.platform === "win32") {
+      killWindowsProcessTree(child)
+      return
+    }
     if (killGraceMs === 0) {
       try { child.kill("SIGKILL") } catch {}
       return
@@ -332,6 +357,10 @@ export async function runMediaCommand(
   return { stdout, stderr }
 }
 
+function withoutCarriageReturn(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line
+}
+
 /** Streams lines from stdout (default) or stderr with byte/line caps, timeout/abort cleanup, and close-only settlement. */
 export async function streamMediaLines(
   binary: string,
@@ -370,7 +399,7 @@ export async function streamMediaLines(
           binary,
         })
       }
-      for (const line of lines) onLine(line)
+      for (const line of lines) onLine(withoutCarriageReturn(line))
     } catch (error) {
       proc.fail(error)
     }
@@ -391,5 +420,6 @@ export async function streamMediaLines(
 
   const exit = await proc.done
   if (exit.code !== 0) throw mediaExitError(binary, stderrTail, exit)
-  if (pending !== "") onLine(pending)
+  const last = withoutCarriageReturn(pending)
+  if (last !== "") onLine(last)
 }

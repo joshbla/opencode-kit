@@ -3,12 +3,13 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { accessSync, constants, existsSync, rmSync, statSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { isAbsolute, join, posix as pathPosix, win32 as pathWin32 } from "node:path"
+import { isAbsolute, join, posix, win32 } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { execCliSync, resolveCliLaunch, resolveStockCli } from "@opencode-kit/core/compat"
 import { isolatedEnvironment } from "./isolation.ts"
 import { HarnessClient, HarnessHttpError } from "./client.ts"
 
@@ -17,7 +18,6 @@ const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url))
 const DEFAULT_FAILURE_LOG_DIR = /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(MODULE_DIR)
   ? join(tmpdir(), "opencode-kit", "harness-failure-logs")
   : join(REPO_ROOT, ".local/harness-failure-logs")
-const MACOS_STOCK_APP = "/Applications/OpenCode.app"
 const DEFAULT_WATCHDOG_MS = 180_000
 const DEFAULT_TERMINATE_GRACE_MS = 5_000
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -30,89 +30,32 @@ export type BinaryResolutionOptions = {
   readonly isExecutable?: (path: string) => boolean
 }
 
-function defaultIsExecutable(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false
-    if (process.platform === "win32") return true
-    accessSync(path, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
-
-function pathLookupCandidates(platform: NodeJS.Platform): readonly string[] {
-  if (platform === "win32") return ["opencode-cli.exe", "opencode.exe", "opencode-cli.cmd", "opencode.cmd"]
-  return ["opencode-cli", "opencode"]
-}
-
 /**
  * Resolves the stock OpenCode V2 CLI binary across macOS, Linux, and Windows.
  * Explicit `binaryPath`, `V2_TEST_BINARY_PATH`, or `V2_TEST_APP_PATH` overrides fail closed
  * immediately when missing instead of silently falling back to another binary.
  */
 export function resolveV2Binary(options: BinaryResolutionOptions = {}): string {
-  const env = options.env !== undefined ? options.env : process.env
   const platform = options.platform !== undefined ? options.platform : process.platform
-  const isExecutable = options.isExecutable !== undefined ? options.isExecutable : defaultIsExecutable
-  const pathApi = platform === "win32" ? pathWin32 : pathPosix
-
-  if (options.binaryPath !== undefined && options.binaryPath !== "") {
-    if (isExecutable(options.binaryPath)) return options.binaryPath
-    throw new Error(`OpenCode V2 binary not found or not executable at explicit binaryPath: ${options.binaryPath}`)
+  const located = resolveStockCli({
+    binaryPath: options.binaryPath === "" ? undefined : options.binaryPath,
+    env: options.env,
+    platform,
+    isExecutable: options.isExecutable,
+  })
+  if (located.status === "found") return located.path
+  const { source, checked } = located
+  if (source !== undefined) {
+    throw new Error(`OpenCode V2 binary not found or not executable at ${source === "binaryPath" ? "explicit binaryPath" : source}: ${checked.join(", ")}`)
   }
-
-  const explicitBinary = env.V2_TEST_BINARY_PATH
-  if (explicitBinary !== undefined && explicitBinary !== "") {
-    if (isExecutable(explicitBinary)) return explicitBinary
-    throw new Error(`OpenCode V2 binary not found or not executable at V2_TEST_BINARY_PATH: ${explicitBinary}`)
-  }
-
-  const explicitApp = env.V2_TEST_APP_PATH
-  if (explicitApp !== undefined && explicitApp !== "") {
-    const candidate = platform === "darwin" ? pathApi.join(explicitApp, "Contents/Resources/opencode-cli") : explicitApp
-    if (isExecutable(candidate)) return candidate
-    throw new Error(`OpenCode V2 binary not found or not executable under V2_TEST_APP_PATH (${explicitApp}): ${candidate}`)
-  }
-
-  const checked: string[] = []
-  if (platform === "darwin") {
-    const macCandidate = pathApi.join(MACOS_STOCK_APP, "Contents/Resources/opencode-cli")
-    checked.push(macCandidate)
-    if (isExecutable(macCandidate)) return macCandidate
-  }
-  if (platform === "win32") {
-    const localKey = Object.keys(env).find(key => key.toUpperCase() === "LOCALAPPDATA")
-    const local = localKey === undefined ? undefined : env[localKey]
-    if (typeof local === "string" && local !== "" && pathWin32.isAbsolute(local)) {
-      const winCandidate = pathWin32.join(local, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
-      checked.push(winCandidate)
-      if (isExecutable(winCandidate)) return winCandidate
-    }
-  }
-
-  const pathValue = env.PATH !== undefined ? env.PATH : env.Path
-  if (typeof pathValue === "string" && pathValue !== "") {
-    const names = pathLookupCandidates(platform)
-    for (const rawDir of pathValue.split(pathApi.delimiter)) {
-      const dir = rawDir.trim()
-      if (dir === "") continue
-      for (const name of names) {
-        const candidate = pathApi.join(dir, name)
-        checked.push(candidate)
-        if (isExecutable(candidate)) return candidate
-      }
-    }
-  }
-
   throw new Error(
     `Could not locate an OpenCode V2 binary for platform ${platform}. `
-      + `Set V2_TEST_BINARY_PATH (or V2_TEST_APP_PATH on macOS). Checked: ${checked.length === 0 ? "(empty PATH)" : checked.slice(0, 8).join(", ")}${checked.length > 8 ? ` (+${checked.length - 8} more)` : ""}`,
+      + `Set V2_TEST_BINARY_PATH or V2_TEST_APP_PATH. Checked: ${checked.length === 0 ? "(empty PATH)" : checked.slice(0, 8).join(", ")}${checked.length > 8 ? ` (+${checked.length - 8} more)` : ""}`,
   )
 }
 
 export function readBinaryVersion(binary: string, env: NodeJS.ProcessEnv): string {
-  const output = execFileSync(binary, ["--version"], { env, encoding: "utf8" }).trim()
+  const output = execCliSync(binary, ["--version"], { env, encoding: "utf8" }).trim()
   const match = /^(?:opencode v)?(2\.\d+\.\d+)$/.exec(output)
   if (match === null) throw new Error(`Unexpected OpenCode V2 binary version from ${binary}: ${output}`)
   return match[1]
@@ -306,13 +249,48 @@ function addPasswordSecrets(secrets: Set<string>, password: string): void {
   secrets.add(basicAuthToken(password))
 }
 
-export function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
+/** Windows variables that programs need to start and that hold no user data. */
+const WINDOWS_SYSTEM_VARIABLES = ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT"]
+
+/** The host variables a disposable server starts with, pointing its home and temporary folders into the sandbox. */
+export function sandboxHostEnvironment(options: {
+  readonly temp: string
+  readonly home: string
+  readonly managed: boolean
+  readonly env?: NodeJS.ProcessEnv
+  readonly platform?: NodeJS.Platform
+}): NodeJS.ProcessEnv {
+  const { temp, home, managed, env = process.env, platform = process.platform } = options
+  if (platform !== "win32") return { PATH: env.PATH, HOME: home, TMPDIR: managed ? posix.join(temp, "tmp") : tmpdir() }
+
+  const inherited = Object.fromEntries(Object.entries(env)
+    .map(([name, value]) => [name.toUpperCase(), value] as const)
+    .filter(([name]) => name === "PATH" || WINDOWS_SYSTEM_VARIABLES.includes(name)))
+  const tmp = win32.join(temp, "tmp")
+  return {
+    ...inherited,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: win32.join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: win32.join(home, "AppData", "Local"),
+    TEMP: tmp,
+    TMP: tmp,
+    TMPDIR: tmp,
+    // Empty rather than absent: libuv copies missing profile variables from the parent process.
+    HOMEDRIVE: "",
+    HOMEPATH: "",
+  }
+}
+
+/** Signals a child, or on Windows ends its process tree. Returns true when that was a forced kill rather than a request to exit. */
+export function signalChild(child: ChildProcess, signal: NodeJS.Signals): boolean {
   const pid = child.pid
-  if (pid === undefined) return
+  if (pid === undefined) return false
+  const forced = process.platform === "win32" || signal === "SIGKILL"
   if (process.platform === "win32") {
     try {
       execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 })
-      return
+      return forced
     } catch {
       // Process may already have exited or taskkill may be unavailable; fall through to child.kill.
     }
@@ -321,6 +299,16 @@ export function signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
     child.kill(signal)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+  }
+  return forced
+}
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
   }
 }
 
@@ -350,7 +338,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
   const moduleUrl = (moduleName: string) => pathToFileURL(moduleDir(moduleName)).href
 
   const env = isolatedEnvironment(
-    { PATH: process.env.PATH, HOME: home, TMPDIR: managed ? join(temp, "tmp") : tmpdir() },
+    sandboxHostEnvironment({ temp, home, managed }),
     temp,
   )
   env.OPENCODE_DISABLE_MODELS_FETCH = "1"
@@ -359,7 +347,15 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     env.OPENCODE_DISABLE_PROJECT_CONFIG = "1"
   }
   const dbPath = env.OPENCODE_DB!
+  for (const dir of [home, join(temp, "tmp"), env.APPDATA, env.LOCALAPPDATA]) {
+    if (dir !== undefined) await mkdir(dir, { recursive: true })
+  }
   const version = readBinaryVersion(binary, env)
+  const launch = resolveCliLaunch(
+    binary,
+    ["serve", ...(managed ? ["--service"] : []), "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
+    { env },
+  )
 
   let currentPassword = managed ? "" : randomUUID()
   const secrets = new Set<string>(options.secrets !== undefined ? options.secrets : [])
@@ -380,6 +376,9 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
   }
 
   let child: ChildProcess | undefined
+  // The server's own PID once registered; differs from the child's when a wrapper started it.
+  let serverPid: number | undefined
+  let earlierRegistrations = new Set<string>()
   let childError: Error | undefined
   let currentUrl: string | undefined
   let currentClient: HarnessClient | undefined
@@ -412,7 +411,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
       try { signalChild(child!, "SIGKILL") } catch {}
     }
     if (cleanupTemp) {
-      try { rmSync(temp, { recursive: true, force: true }) } catch {}
+      try { rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {}
     }
   }
   process.once("exit", onProcessExit)
@@ -429,25 +428,38 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     }
   }
 
-  async function readManagedRegistration(): Promise<{ url: string; password: string } | undefined> {
+  type Registration = { readonly pid: number; readonly url: string; readonly password: string }
+
+  async function readRegistrations(): Promise<Registration[]> {
     const stateDir = join(env.XDG_STATE_HOME!, "opencode")
-    if (!existsSync(stateDir)) return undefined
+    if (!existsSync(stateDir)) return []
+    const found: Registration[] = []
     for (const file of await readdir(stateDir)) {
       if (!/^service.*\.json$/.test(file)) continue
       const text = await readFile(join(stateDir, file), "utf8")
       if (!text.trimEnd().endsWith("}")) continue
       const record = JSON.parse(text) as { pid?: number; url?: string; password?: string }
-      if (record.pid === child?.pid && typeof record.url === "string" && typeof record.password === "string") {
-        return { url: record.url.replace(/\/$/, ""), password: record.password }
+      if (typeof record.pid === "number" && typeof record.url === "string" && typeof record.password === "string") {
+        found.push({ pid: record.pid, url: record.url.replace(/\/$/, ""), password: record.password })
       }
     }
-    return undefined
+    return found
   }
 
+  const registrationKey = (record: Registration) => `${record.pid} ${record.url}`
+
+  async function readManagedRegistration(): Promise<Registration | undefined> {
+    // A wrapped server registers its own PID, so accept any live one that this run added to the private state folder.
+    return (await readRegistrations()).find(record => record.pid === child?.pid
+      || (!launch.direct && !earlierRegistrations.has(registrationKey(record)) && processExists(record.pid)))
+  }
+
+  /** Resolves true when the server exited by itself, false when it was killed. Windows always kills: it has no graceful signal. */
   async function stop(stopOptions: { readonly force?: boolean } = {}): Promise<boolean> {
     currentClient?.close()
     currentClient = undefined
     currentUrl = undefined
+    serverPid = undefined
     if (!alive()) {
       child = undefined
       return true
@@ -456,11 +468,10 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     const exited = once(proc, "exit")
     let forced = false
     if (stopOptions.force === true) {
-      forced = true
-      signalChild(proc, "SIGKILL")
+      forced = signalChild(proc, "SIGKILL")
       await exited
     } else {
-      signalChild(proc, "SIGTERM")
+      forced = signalChild(proc, "SIGTERM")
       const forceTimer = setTimeout(() => {
         if (proc.exitCode === null && proc.signalCode === null) {
           forced = true
@@ -484,6 +495,8 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     const logOffset = logs.length
     currentUrl = undefined
     childError = undefined
+    serverPid = undefined
+    if (managed && !launch.direct) earlierRegistrations = new Set((await readRegistrations()).map(registrationKey))
 
     const spawnEnv = { ...env }
     if (managed) delete spawnEnv.OPENCODE_PASSWORD
@@ -491,9 +504,12 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     // Keep disposable V2 servers in the probe's process group on POSIX so
     // verification-runner's process.kill(-pid, "SIGKILL") cleans up both on cancel/timeout.
     const proc = spawn(
-      binary,
-      ["serve", ...(managed ? ["--service"] : []), "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
-      { cwd: workspace, env: spawnEnv, stdio: ["ignore", "pipe", "pipe"], detached: false },
+      launch.command,
+      launch.args,
+      {
+        cwd: workspace, env: spawnEnv, stdio: ["ignore", "pipe", "pipe"], detached: false,
+        windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      },
     )
     child = proc
     proc.on("error", error => {
@@ -522,6 +538,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
         if (reg !== undefined) {
           currentUrl = reg.url
           currentPassword = reg.password
+          serverPid = reg.pid
           addPasswordSecrets(secrets, currentPassword)
           break
         }
@@ -562,7 +579,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
     }
 
     if (options.onStarted !== undefined) {
-      await options.onStarted({ pid: proc.pid!, url: currentUrl, password: currentPassword, version })
+      await options.onStarted({ pid: serverPid !== undefined ? serverPid : proc.pid!, url: currentUrl, password: currentPassword, version })
     }
   }
 
@@ -582,7 +599,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
       filePath,
       JSON.stringify({
         version,
-        pid: child.pid,
+        pid: serverPid !== undefined ? serverPid : child.pid,
         url: overrides.url !== undefined ? overrides.url : currentUrl,
         password: currentPassword,
       }),
@@ -632,7 +649,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
   }
 
   try {
-    for (const dir of [home, workspace, configDir, join(temp, "tmp")]) {
+    for (const dir of [workspace, configDir]) {
       await mkdir(dir, { recursive: true })
     }
     if (options.modules !== undefined) {
@@ -682,7 +699,7 @@ export async function startV2Server(options: V2ServerOptions = {}): Promise<V2Se
       dbPath,
       env,
       moduleUrl,
-      get pid() { return child?.pid },
+      get pid() { return serverPid !== undefined ? serverPid : child?.pid },
       get url() {
         assert.ok(currentUrl !== undefined, `Disposable V2 server (${name}) is not started`)
         return currentUrl

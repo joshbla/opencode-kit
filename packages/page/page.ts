@@ -74,13 +74,18 @@ export async function writeEmergency(dir: string, rootID: string, sent: number) 
   return path
 }
 
-export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner, now: () => number = Date.now): Plugin.Plugin {
+export function createPagePlugin(post: Post = fetch, banner?: Banner, now: () => number = Date.now): Plugin.Plugin {
+  const usesDefaultBanner = banner === undefined
+  const showMacBanner = banner ?? macBanner
   return {
     id: "local.page",
     async setup(ctx) {
       const desktopOnly = ctx.options.desktopOnly === true
       if (ctx.options.desktopOnly !== undefined && typeof ctx.options.desktopOnly !== "boolean") throw new Error("Invalid desktopOnly setting")
       if (desktopOnly && ctx.options.desktop !== true) throw new Error("Desktop-only paging needs desktop banners")
+      if ((ctx.options.desktop === true || desktopOnly) && usesDefaultBanner && process.platform !== "darwin") {
+        throw new Error("Desktop banners are currently supported only on macOS")
+      }
       const options = desktopOnly ? undefined : pageToolOptions(ctx.options)
       /** Per root conversation, the blocker sends and reply cancels still queued or running, and their queue. */
       const queues = new Map<string, { pending: number; tail: Promise<unknown> }>()
@@ -115,7 +120,7 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
       })
       /** Shows the Mac banner when enabled. False if it could not be shown. */
       const showBanner = async (level: Level, message: string, rootID: string) => options?.desktop === false ||
-        await banner(`OpenCode: ${LEVELS[level].label}`, message, LEVELS[level].sound, rootID).then(() => true, () => false)
+        await showMacBanner(`OpenCode: ${LEVELS[level].label}`, message, LEVELS[level].sound, rootID).then(() => true, () => false)
       async function desktopPage(level: Level, message: string, rootID: string) {
         if (!await showBanner(level, message, rootID)) throw new Error("Mac banner failed. Check notification permissions for OpenCode Pages. Phone delivery is off.")
       }
@@ -187,7 +192,7 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
         } catch {
           const message = "Could not stop a repeating OpenCode alert. Acknowledge it in Pushover; it otherwise stops after an hour."
           console.warn(`${message} (${rootID})`)
-          if (options.desktop) await banner("OpenCode: Alert still repeating", message, LEVELS.issue.sound, `cancel-${rootID}`).catch(() => {})
+          if (options.desktop) await showMacBanner("OpenCode: Alert still repeating", message, LEVELS.issue.sound, `cancel-${rootID}`).catch(() => {})
           return
         }
         for (const record of records) await rm(record.path, { force: true })

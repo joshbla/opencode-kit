@@ -46,6 +46,7 @@ import {
   machineManifestPath,
   readSafeTextFile,
   readSyncState,
+  sameHostPath,
   sha256SafeFile,
   syncStatePath,
   type ManagedArtifact,
@@ -118,17 +119,6 @@ export type UninstallResult = {
   readonly dryRun: boolean
   readonly actions: readonly UninstallAction[]
   readonly errors: readonly string[]
-}
-
-function sameResolvedPath(a: string, b: string): boolean {
-  const resolvedA = resolve(a)
-  const resolvedB = resolve(b)
-  if (resolvedA === resolvedB) return true
-  try {
-    return realpathSync(resolvedA) === realpathSync(resolvedB)
-  } catch {
-    return false
-  }
 }
 
 type InferredManifestMeta = {
@@ -205,13 +195,13 @@ function uninstallOwnedCanonicalFile(options: {
   readonly canonicalPath: string
   readonly configDir: string
   readonly dryRun: boolean
+  readonly platform: SupportedPlatform
   readonly hasOwnershipBanner: (content: string) => boolean
   readonly label: string
 }): UninstallAction {
-  const { artifact, canonicalPath, configDir, dryRun, hasOwnershipBanner, label } = options
-  const resolvedArtifactPath = resolve(artifact.path)
+  const { artifact, canonicalPath, configDir, dryRun, platform, hasOwnershipBanner, label } = options
 
-  if (resolvedArtifactPath !== canonicalPath) {
+  if (!sameHostPath(artifact.path, canonicalPath, platform)) {
     return {
       kind: artifact.kind,
       path: artifact.path,
@@ -356,6 +346,7 @@ export function removeManagedArtifact(
       canonicalPath: canonicalConfigPath,
       configDir,
       dryRun,
+      platform,
       hasOwnershipBanner: (content) => content.startsWith(GENERATED_HEADER),
       label: "opencode.jsonc",
     })
@@ -367,6 +358,7 @@ export function removeManagedArtifact(
       canonicalPath: canonicalAgentsPath,
       configDir,
       dryRun,
+      platform,
       hasOwnershipBanner: hasInstructionsOwnershipBanner,
       label: "AGENTS.md",
     })
@@ -378,6 +370,7 @@ export function removeManagedArtifact(
       canonicalPath: canonicalReceiptPath,
       configDir,
       dryRun,
+      platform,
       hasOwnershipBanner: (content) => {
         try {
           const parsed = JSON.parse(content) as Record<string, unknown>
@@ -416,8 +409,8 @@ export function removeManagedArtifact(
     }
 
     const expectedPaths = canonicalShimPaths(shimId, canonicalBinDir, platform, context.extraShims)
-    const resolvedArtifactPath = resolve(artifact.path)
-    if (!expectedPaths.includes(resolvedArtifactPath)) {
+    const matchedExpectedPath = expectedPaths.find((candidate) => sameHostPath(artifact.path, candidate, platform))
+    if (matchedExpectedPath === undefined) {
       return {
         kind: artifact.kind,
         path: artifact.path,
@@ -425,6 +418,7 @@ export function removeManagedArtifact(
         detail: `Refusing to remove CLI shim ${shimId} at ${artifact.path}: path does not match canonical destination(s) ${expectedPaths.join(", ")}.`,
       }
     }
+    const resolvedArtifactPath = matchedExpectedPath
 
     const protectedTarget = expectedPaths.find((target) => isProtectedUserPath(target, configDir))
     if (protectedTarget !== undefined) {
@@ -591,8 +585,7 @@ export function removeManagedArtifact(
     }
 
     const canonicalSkillPath = resolve(join(configDir, "skills", skillName))
-    const resolvedArtifactPath = resolve(artifact.path)
-    if (resolvedArtifactPath !== canonicalSkillPath) {
+    if (!sameHostPath(artifact.path, canonicalSkillPath, platform)) {
       return {
         kind: artifact.kind,
         path: artifact.path,
@@ -664,11 +657,11 @@ export function removeManagedArtifact(
         }
       }
       const matchesExpectedLexical =
-        sameResolvedPath(resolvedTarget, expectedSourceDir) || isInsideOrEqual(expectedSourceDir, resolvedTarget)
+        sameHostPath(resolvedTarget, expectedSourceDir, platform) || isInsideOrEqual(expectedSourceDir, resolvedTarget, platform)
       let matchesExpectedReal = matchesExpectedLexical
       if (existsSync(expectedSourceDir) && existsSync(resolvedTarget)) {
         try {
-          matchesExpectedReal = isInsideOrEqual(realpathSync(expectedSourceDir), realpathSync(resolvedTarget))
+          matchesExpectedReal = isInsideOrEqual(realpathSync.native(expectedSourceDir), realpathSync.native(resolvedTarget), platform)
         } catch {
           matchesExpectedReal = false
         }
@@ -792,8 +785,7 @@ export function removeManagedArtifact(
       }
     }
 
-    const resolvedArtifactPath = resolve(artifact.path)
-    if (resolvedArtifactPath !== canonicalDesktopOverrideTarget) {
+    if (!sameHostPath(artifact.path, canonicalDesktopOverrideTarget, platform)) {
       return {
         kind: artifact.kind,
         path: artifact.path,
@@ -987,7 +979,7 @@ export function removeManagedArtifact(
       if (state !== null) {
         const fromState = state.managedArtifacts.filter((item) => item.kind === "scheduled-check")
         const alreadyIncluded = fromState.some(
-          (item) => item.id === artifact.id && resolve(item.path) === resolve(artifact.path),
+          (item) => item.id === artifact.id && sameHostPath(item.path, artifact.path, platform),
         )
         if (fromState.length > 0) {
           trackedGroup = alreadyIncluded ? fromState : [artifact, ...fromState]
@@ -1010,11 +1002,10 @@ export function removeManagedArtifact(
       legacyMarkerPrefixes: context.legacyOwners?.scheduleMarkerPrefixes,
     })
 
-    const resolvedTarget = resolve(artifact.path)
     const matched =
       outcome.items.find(
         (item) =>
-          (artifact.id !== undefined && item.id === artifact.id) || resolve(item.path) === resolvedTarget,
+          (artifact.id !== undefined && item.id === artifact.id) || sameHostPath(item.path, artifact.path, platform),
       ) ?? outcome.items[0]
 
     if (matched !== undefined) {
@@ -1085,7 +1076,7 @@ export function uninstallMachine(options: UninstallOptions): UninstallResult {
   const canonicalBinDir =
     options.binDir !== undefined ? resolve(options.binDir) : resolve(defaultBinDir(inferredHomeDir))
   const canonicalDesktopOverrideTarget = resolve(
-    options.desktopOverrideTarget ?? defaultOverrideTarget(inferredPlatform, process.env, inferredHomeDir),
+    options.desktopOverrideTarget ?? defaultOverrideTarget(inferredPlatform, options.env ?? process.env, inferredHomeDir),
   )
 
   const effectiveLegacyOwners = options.legacyOwners ?? options.site?.legacyOwners

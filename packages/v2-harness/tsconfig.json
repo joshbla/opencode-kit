@@ -10,5 +10,9 @@
     "**/*.test.ts",
     "**/gui/**"
   ],
-  "references": []
+  "references": [
+    {
+      "path": "../core"
+    }
+  ]
 }

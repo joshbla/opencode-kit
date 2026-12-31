@@ -16,8 +16,6 @@ import {
 } from "@opencode-kit/core/compat"
 import {
   extendPluginPaths,
-  isLegacyPluginUrl,
-  parsePluginLocation,
   pluginDir,
   type PluginPathMap,
 } from "@opencode-kit/core/plugin-paths"
@@ -67,11 +65,20 @@ import {
   machineManifestPath,
   readSafeTextFile,
   readSyncState,
+  sameHostPath,
   sha256SafeFile,
   sha256Text,
   type SyncState,
 } from "./state.ts"
-import { patchesOf, resolveLegacySkillSourceDirs, resolveToolkitDir, type PatchCheckResult, type SyncSite } from "./site.ts"
+import {
+  parseSitePluginLocation,
+  patchesOf,
+  resolveLegacySkillSourceDirs,
+  resolveSitePluginPaths,
+  resolveToolkitDir,
+  type PatchCheckResult,
+  type SyncSite,
+} from "./site.ts"
 
 export type DoctorCheckStatus = "pass" | "warn" | "fail" | "skip"
 
@@ -176,11 +183,15 @@ function normalizePluginToken(raw: string): string {
   return lower.startsWith("local.") ? lower.slice("local.".length) : lower
 }
 
-function extractExpectedPluginNames(compiled: CompiledMachine, pluginPaths: PluginPathMap): readonly string[] {
+function extractExpectedPluginNames(
+  compiled: CompiledMachine,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): readonly string[] {
   const out: string[] = []
   const seen = new Set<string>()
   for (const { spec } of readPluginEntries(compiled.config)) {
-    const parsed = parsePluginLocation(spec, pluginPaths)
+    const parsed = parseSitePluginLocation(spec, pluginPaths, fallbackPluginPaths)
     const name = parsed !== null ? parsed.pluginId.toLowerCase() : normalizePluginToken(spec)
     if (name.length > 0 && !seen.has(name)) {
       seen.add(name)
@@ -190,12 +201,22 @@ function extractExpectedPluginNames(compiled: CompiledMachine, pluginPaths: Plug
   return out
 }
 
-function compiledExpectsWorkspaceLayout(compiled: CompiledMachine | null, pluginPaths: PluginPathMap): boolean {
+function compiledExpectsWorkspaceLayout(
+  compiled: CompiledMachine | null,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): boolean {
   if (compiled === null) return false
-  return readPluginEntries(compiled.config).some(({ spec }) => parsePluginLocation(spec, pluginPaths)?.layout === "workspace")
+  return readPluginEntries(compiled.config).some(
+    ({ spec }) => parseSitePluginLocation(spec, pluginPaths, fallbackPluginPaths)?.layout === "workspace",
+  )
 }
 
-function inspectLoadedPlugins(plugins: readonly unknown[], pluginPaths: PluginPathMap): {
+function inspectLoadedPlugins(
+  plugins: readonly unknown[],
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): {
   readonly loadedIds: Set<string>
   readonly errored: readonly string[]
   readonly staleLegacySources: readonly string[]
@@ -207,7 +228,10 @@ function inspectLoadedPlugins(plugins: readonly unknown[], pluginPaths: PluginPa
 
   const recordLegacyIfPresent = (candidate: unknown): void => {
     if (typeof candidate !== "string" || candidate.trim().length === 0) return
-    if (isLegacyPluginUrl(candidate, pluginPaths) && !seenLegacy.has(candidate)) {
+    if (
+      parseSitePluginLocation(candidate, pluginPaths, fallbackPluginPaths)?.layout === "legacy" &&
+      !seenLegacy.has(candidate)
+    ) {
       seenLegacy.add(candidate)
       staleLegacySources.push(candidate)
     }
@@ -216,7 +240,7 @@ function inspectLoadedPlugins(plugins: readonly unknown[], pluginPaths: PluginPa
   for (const item of plugins) {
     if (typeof item === "string") {
       recordLegacyIfPresent(item)
-      const parsed = parsePluginLocation(item, pluginPaths)
+      const parsed = parseSitePluginLocation(item, pluginPaths, fallbackPluginPaths)
       const normalized = parsed !== null ? parsed.pluginId.toLowerCase() : normalizePluginToken(item)
       if (normalized.length > 0) loadedIds.add(normalized)
       continue
@@ -234,7 +258,7 @@ function inspectLoadedPlugins(plugins: readonly unknown[], pluginPaths: PluginPa
           : typeof record.specifier === "string"
             ? record.specifier
             : ""
-    const parsed = parsePluginLocation(rawId, pluginPaths)
+    const parsed = parseSitePluginLocation(rawId, pluginPaths, fallbackPluginPaths)
     const normalized = parsed !== null ? parsed.pluginId.toLowerCase() : normalizePluginToken(rawId)
     const state =
       typeof record.state === "object" && record.state !== null && !Array.isArray(record.state)
@@ -263,6 +287,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const checkoutDir = resolve(options.checkoutDir)
   const toolkitDir = resolve(resolveToolkitDir(site, checkoutDir))
   const configDir = resolve(options.configDir)
+  const hasSplitToolkit = !sameHostPath(toolkitDir, checkoutDir)
   const checks: DoctorCheck[] = []
 
   const runDetectHost = options.deps?.detectHost ?? defaultDetectHost
@@ -562,7 +587,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
       } else {
         const res = await runCheckHelpers({
           checkoutDir,
-          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+          ...(hasSplitToolkit ? { toolkitDir } : {}),
           ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
           platform: manifest.platform,
           arch: manifest.arch,
@@ -741,7 +766,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         site.pluginPaths !== undefined && Object.hasOwn(site.pluginPaths, "context-gauge")
           ? join(pluginDir(checkoutDir, "context-gauge", undefined, extendPluginPaths(site.pluginPaths)), "gui")
           : join(pluginDir(toolkitDir, "context-gauge"), "gui")
-      const targetDir = defaultOverrideTarget(manifest.platform, process.env, manifest.homeDir)
+      const targetDir = defaultOverrideTarget(manifest.platform, options.env ?? process.env, manifest.homeDir)
       const diff = runDiffOverride(sourceDir, targetDir, {
         legacyMarkers: site.legacyOwners?.contextGaugeMarkers,
       })
@@ -1024,12 +1049,13 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         hint: "Inspect opencode.log for plugin load errors.",
       })
     } else {
-      const pluginPaths = extendPluginPaths(site.pluginPaths)
+      const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+      const basePluginPaths = extendPluginPaths(site.pluginPaths)
       const loadedList = service.plugins ?? []
-      const { loadedIds, errored, staleLegacySources } = inspectLoadedPlugins(loadedList, pluginPaths)
-      const expectedNames = compiled !== null ? extractExpectedPluginNames(compiled, pluginPaths) : []
+      const { loadedIds, errored, staleLegacySources } = inspectLoadedPlugins(loadedList, splitPluginPaths, basePluginPaths)
+      const expectedNames = compiled !== null ? extractExpectedPluginNames(compiled, splitPluginPaths, basePluginPaths) : []
       const missingPlugins = expectedNames.filter((name) => !isExpectedPluginLoaded(name, loadedIds, site))
-      const expectsWorkspace = compiledExpectsWorkspaceLayout(compiled, pluginPaths)
+      const expectsWorkspace = compiledExpectsWorkspaceLayout(compiled, splitPluginPaths, basePluginPaths)
       const staleLegacy = expectsWorkspace ? staleLegacySources : []
 
       if (missingPlugins.length > 0 || errored.length > 0 || staleLegacy.length > 0) {

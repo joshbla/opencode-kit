@@ -1,7 +1,9 @@
 // Generic helpers for locating the stock OpenCode application, checking its CLI version,
 // and constructing a sanitized environment free of inherited OpenCode/XDG/Electron/npm overrides.
-import { execFileSync } from "node:child_process"
 import { delimiter } from "node:path"
+import { execCliSync, resolveStockCli, type ResolveStockCliOptions } from "./compat.ts"
+
+export { resolveStockCli }
 
 export const stockApp = "/Applications/OpenCode.app"
 
@@ -10,8 +12,15 @@ export function testAppPath() {
   return stockApp
 }
 
+/** The OpenCode CLI's path on macOS, Windows or Linux. Throws when none is installed or an explicit setting names a missing one. */
+export function stockCliPath(options: ResolveStockCliOptions = {}): string {
+  const located = resolveStockCli(options)
+  if (located.status === "missing") throw new Error(located.reason)
+  return located.path
+}
+
 export function binaryVersion(binary: string, env: NodeJS.ProcessEnv) {
-  const output = execFileSync(binary, ["--version"], { env, encoding: "utf8" }).trim()
+  const output = execCliSync(binary, ["--version"], { env, encoding: "utf8" }).trim()
   const match = /^(?:opencode v)?(2\.\d+\.\d+)$/.exec(output)
   if (match === null) throw new Error(`Unexpected V2 binary version: ${output}`)
   return match[1]
@@ -30,10 +39,26 @@ function cleanPath(value: string): string {
   return kept.join(delimiter)
 }
 
-export function stockEnvironment(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+const xdgHomes = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]
+/** A display setting users choose for their desktop session, unlike Electron's process overrides. */
+const desktopSettings = ["ELECTRON_OZONE_PLATFORM_HINT"]
+
+/**
+ * Copies an environment without OpenCode, Electron, npm and Node overrides.
+ * The `XDG_*_HOME` folders are removed only alongside `OPENCODE_*` variables, which mark an environment inherited from
+ * another OpenCode runtime; otherwise they are the user's own. Session variables such as `XDG_RUNTIME_DIR` always stay.
+ */
+export function stockEnvironment(input: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const env = { ...input }
+  const normalize = (name: string) => (platform === "win32" ? name.toUpperCase() : name)
+  const inherited = Object.keys(env).some(name => normalize(name).startsWith("OPENCODE_") && env[name] !== undefined)
   for (const name of Object.keys(env)) {
-    if (/^(OPENCODE_|XDG_|ELECTRON_)/.test(name) || /^npm_/i.test(name) || ["NODE_OPTIONS", "NODE_PATH"].includes(name)) {
+    const key = normalize(name)
+    if (
+      key.startsWith("OPENCODE_") || (inherited && xdgHomes.includes(key)) ||
+      (key.startsWith("ELECTRON_") && !desktopSettings.includes(key)) ||
+      /^npm_/i.test(name) || ["NODE_OPTIONS", "NODE_PATH"].includes(key)
+    ) {
       delete env[name]
       continue
     }

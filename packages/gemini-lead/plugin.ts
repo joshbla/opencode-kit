@@ -37,6 +37,7 @@ import {
   type SessionID,
   type SessionInfo,
 } from "./plugin-format.ts"
+import { sameDirectory } from "./platform-paths.ts"
 import { createInteractionHandlers, createSessionVerifier, type OpenForm } from "./plugin-interactions.ts"
 import { KIND_HEADER, registerSteps, SESSION_HEADER as HEADER, unsent } from "./provider-package.ts"
 import { StepWriter } from "./step-writer.ts"
@@ -641,7 +642,7 @@ export function createGeminiLeadPlugin({
       const sessionID = id as SessionID
       const other = drainingFor(sessionID)
       if (other !== undefined && other !== self) return undefined
-      if (!leads.has(sessionID) && (unloading !== undefined || (await ctx.session.get({ sessionID })).location.directory !== ctx.location.directory)) return undefined
+      if (!leads.has(sessionID) && (unloading !== undefined || !sameDirectory((await ctx.session.get({ sessionID })).location.directory, ctx.location.directory))) return undefined
       if (requestCompaction(sessionID, input.midTurn)) {
         compactionOutcomes.set(sessionID, "Started. Antigravity is in the middle of a turn and compacts this chat as the turn goes on; there is nothing to repeat")
         return undefined
@@ -772,7 +773,7 @@ export function createGeminiLeadPlugin({
 
       // A dead process or a moved working directory cannot keep serving the chat. Nor can a new session whose first prompt
       // was stopped before it was sent: the saved record describes the session before it, and this one knows nothing.
-      if (liveChat !== undefined && (!liveChat.alive || liveChat.directory !== directory
+      if (liveChat !== undefined && (!liveChat.alive || !sameDirectory(liveChat.directory, directory)
         || (saved !== undefined && saved.acpSessionID !== liveChat.sessionId))) await retireLive()
 
       let decision = decide(request.messages, saved, { hasLiveChat: liveChat !== undefined })
@@ -1536,7 +1537,7 @@ export function createGeminiLeadPlugin({
       let alone = false
       const checking = setInterval(() => {
         const wasAlone = alone
-        alone = ![...loaded.values()].includes(ctx.location.directory)
+        alone = ![...loaded.values()].some(directory => sameDirectory(directory, ctx.location.directory))
         if (alone && wasAlone) {
           unloading = "abandoned"
           for (const sessionID of leads.keys()) drain(sessionID)

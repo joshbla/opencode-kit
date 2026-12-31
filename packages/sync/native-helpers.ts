@@ -2,7 +2,6 @@
 // delegating build orchestrator across machine-load, process-ownership, window-capture, and page-notifier.
 
 import { createHash } from "node:crypto"
-import { realpathSync } from "node:fs"
 import { constants, lstat, open, readdir, readFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -10,6 +9,7 @@ import { isInsideNodeModules, resolveHelperCacheDir } from "@opencode-kit/core/r
 import { buildFootprintHelper, verifyFootprintHelper } from "@opencode-kit/machine-guard/footprint"
 import { buildDarwinHelper, verifyDarwinHelper } from "@opencode-kit/machine-guard/process-scan"
 import { resolveSupportedPlatform, type SupportedPlatform } from "./cli-shims.ts"
+import { sameHostPath } from "./state.ts"
 
 export interface UpstreamTerminalNotifierInfo {
   readonly version: string | null
@@ -299,17 +299,6 @@ function resolveHelperToolkitDir(checkoutDir: string, toolkitDir?: string): stri
   return toolkitDir
 }
 
-function sameResolvedPath(a: string, b: string): boolean {
-  const resolvedA = resolve(a)
-  const resolvedB = resolve(b)
-  if (resolvedA === resolvedB) return true
-  try {
-    return realpathSync(resolvedA) === realpathSync(resolvedB)
-  } catch {
-    return false
-  }
-}
-
 interface CompiledHelperLayout {
   readonly sourcePath: string
   readonly cacheDir: string
@@ -429,7 +418,7 @@ async function runAuthoritativeVerifier(
   expectedUid: number | undefined,
 ): Promise<{ readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string } | undefined> {
   if (id === "machine-load") {
-    if (platform === "darwin" && process.platform === "darwin" && arch === process.arch && REPO_ROOT !== undefined && sameResolvedPath(toolkitDir, REPO_ROOT)) {
+    if (platform === "darwin" && process.platform === "darwin" && arch === process.arch && REPO_ROOT !== undefined && sameHostPath(toolkitDir, REPO_ROOT)) {
       return verifyFootprintHelper(layout.cacheDir)
     }
     return undefined
@@ -899,7 +888,7 @@ async function defaultBuildHelper(context: NativeHelperBuildContext): Promise<{ 
   }
 
   if (context.id === "machine-load") {
-    if (REPO_ROOT === undefined || !sameResolvedPath(toolkitDir, REPO_ROOT)) {
+    if (REPO_ROOT === undefined || !sameHostPath(toolkitDir, REPO_ROOT)) {
       const origin = REPO_ROOT === undefined ? "installed package @opencode-kit/sync" : REPO_ROOT
       return {
         ok: false,

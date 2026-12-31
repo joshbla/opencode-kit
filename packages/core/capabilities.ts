@@ -3,7 +3,7 @@
 //
 // Plugins are loaded separately, once per location, and reloaded on their own, so the registry lives with the process and
 // several instances of one plugin are normally registered at once.
-import { resolve } from "node:path"
+import { posix, win32 } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionCompaction } from "@opencode/plugin/promise/session"
 
@@ -285,8 +285,12 @@ function register<T>(slot: Slot<T>, value: T): Dispose {
 /** In registration order. A copy, so a plugin unloading during an awaited call does not disturb the round. */
 const all = <T>(slot: Slot<T>): T[] => [...slot].map(entry => entry.value)
 
+/** Registration key of a directory. Windows paths ignore case, so differently cased spellings share one key. */
+export const directoryKey = (directory: string, platform: NodeJS.Platform = process.platform): string =>
+  platform === "win32" ? win32.resolve(directory).toLowerCase() : posix.resolve(directory)
+
 const scoped = <T>(slot: Slot<Scoped<T>>, directory: string): T | undefined => {
-  const key = resolve(directory)
+  const key = directoryKey(directory)
   return all(slot).findLast(entry => entry.directory === key)?.provider
 }
 
@@ -306,9 +310,9 @@ export class UserPageUnavailableError extends Error {
 }
 
 export const provideIsAway = (directory: string, provider: IsAway): Dispose =>
-  register(getRegistry().isAway, { directory: resolve(directory), provider })
+  register(getRegistry().isAway, { directory: directoryKey(directory), provider })
 export const provideSendPage = (directory: string, provider: SendPage): Dispose =>
-  register(getRegistry().sendPage, { directory: resolve(directory), provider })
+  register(getRegistry().sendPage, { directory: directoryKey(directory), provider })
 
 /** The newest registrations for this directory. */
 export const isAwayProvider = (directory: string): IsAway | undefined => scoped(getRegistry().isAway, directory)
@@ -424,7 +428,7 @@ export const notifyHarnessCompactionFailed = (sessionID: string): Promise<void> 
 // ---- Compaction ----
 
 export const registerCompactionProvider = (directory: string, provider: CompactionProvider): Dispose =>
-  register(getRegistry().compaction, { directory: resolve(directory), provider })
+  register(getRegistry().compaction, { directory: directoryKey(directory), provider })
 
 /** The newest registration for this directory. */
 export const compactionProvider = (directory: string): CompactionProvider | undefined => scoped(getRegistry().compaction, directory)
@@ -525,7 +529,7 @@ export function extractEditedPaths(part: ToolPart, except?: string): string[] {
 /** Registers the active OpenRouter provider IDs for this directory; returns an idempotent disposer. */
 export function registerOpenRouterProviders(directory: string, providers: readonly string[]): Dispose {
   const normalized = [...new Set(providers.map(provider => provider.trim()).filter(provider => provider.length > 0))]
-  return register(getRegistry().openRouterProviders, { directory: resolve(directory), provider: normalized })
+  return register(getRegistry().openRouterProviders, { directory: directoryKey(directory), provider: normalized })
 }
 
 /** The newest active OpenRouter provider IDs for this directory, or undefined when nothing is registered there. */

@@ -18,6 +18,7 @@ import {
   isProtectedUserPath,
   readSafeTextFile,
   readSyncState,
+  sameHostPath,
   sha256SafeFile,
   sha256Text,
   writeSyncState,
@@ -345,9 +346,11 @@ function matchesExpectedWindowsTaskXml(
   }
   const scriptArg = argv[0]!
   if (checkoutDir !== undefined) {
-    const expectedScript = win32.join(checkoutDir, "scripts", "oc-sync.ts")
-    if (scriptArg !== expectedScript) return false
-  } else if (!scriptArg.endsWith("\\scripts\\oc-sync.ts") && !scriptArg.endsWith("/scripts/oc-sync.ts")) {
+    const expectedScript = isWindowsDriveOrUncPath(checkoutDir)
+      ? win32.join(checkoutDir, "scripts", "oc-sync.ts")
+      : posix.join(checkoutDir, "scripts", "oc-sync.ts")
+    if (!sameHostPath(scriptArg, expectedScript, "win32")) return false
+  } else if (!scriptArg.toLowerCase().endsWith("\\scripts\\oc-sync.ts") && !scriptArg.toLowerCase().endsWith("/scripts/oc-sync.ts")) {
     return false
   }
   const flagValue = (flag: string): string | null => {
@@ -355,8 +358,12 @@ function matchesExpectedWindowsTaskXml(
     if (idx === -1 || idx + 1 >= argv.length) return null
     return argv[idx + 1]!
   }
-  if (flagValue("--config-dir") !== configDir) return false
-  if (checkoutDir !== undefined && flagValue("--checkout-dir") !== checkoutDir) return false
+  const recordedConfigDir = flagValue("--config-dir")
+  if (recordedConfigDir === null || !sameHostPath(recordedConfigDir, configDir, "win32")) return false
+  if (checkoutDir !== undefined) {
+    const recordedCheckoutDir = flagValue("--checkout-dir")
+    if (recordedCheckoutDir === null || !sameHostPath(recordedCheckoutDir, checkoutDir, "win32")) return false
+  }
   return true
 }
 
@@ -592,13 +599,17 @@ export function renderScheduleFiles(options: {
     `    <Description>${WIN32_TASK_DESCRIPTION}</Description>`,
     "  </RegistrationInfo>",
     "  <Triggers>",
-    "    <LogonTrigger>",
+    "    <TimeTrigger>",
     "      <Repetition>",
     `        <Interval>PT${intervalMinutes}M</Interval>`,
     "        <StopAtDurationEnd>false</StopAtDurationEnd>",
     "      </Repetition>",
+    "      <StartBoundary>2025-01-01T00:00:00</StartBoundary>",
     "      <Enabled>true</Enabled>",
-    "    </LogonTrigger>",
+    "    </TimeTrigger>",
+    "    <RegistrationTrigger>",
+    "      <Enabled>true</Enabled>",
+    "    </RegistrationTrigger>",
     "  </Triggers>",
     "  <Principals>",
     '    <Principal id="Author">',
@@ -688,10 +699,45 @@ function isKnownAbsentSchedulerResult(platform: SupportedPlatform, result: Sched
     }
     return /does not exist|not loaded|no such file|not found|unit .* could not be found|no files found/i.test(combined)
   }
-  if (/access is denied|permission denied/i.test(combined)) {
+  if (/0x80070005|access is denied|permission denied/i.test(combined)) {
     return false
   }
-  return /cannot find the file|cannot find the path|does not exist|not found/i.test(combined)
+  return /0x80070002|ERROR_FILE_NOT_FOUND|cannot find the file|cannot find the path|does not exist|not found/i.test(combined)
+}
+
+/**
+ * Locale-independent Windows absent-task check: accepts known error codes/messages directly,
+ * and otherwise queries `schtasks.exe /Query /FO CSV /NH` (whose first column is the untranslated
+ * task path `\\<TaskName>`) to prove the task is absent regardless of OS display language.
+ */
+function isWindowsTaskProvablyAbsent(
+  result: ScheduleCommandResult,
+  runCommand: (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => ScheduleCommandResult,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (result.errorCode !== undefined) return false
+  if (isKnownAbsentSchedulerResult("win32", result)) return true
+  const combined = `${result.stdout}\n${result.stderr}`
+  if (/0x80070005|access is denied|permission denied/i.test(combined)) {
+    return false
+  }
+  const listing = runCommand("schtasks.exe", ["/Query", "/FO", "CSV", "/NH"], env)
+  if (listing.errorCode !== undefined || listing.exitCode !== 0) {
+    return false
+  }
+  const lines = listing.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (lines.length === 0) return true
+  const expectedLower = WIN32_TASK_NAME.toLowerCase()
+  for (const line of lines) {
+    const firstField = /^"([^"]*)"/.exec(line)
+    if (firstField === null) return false
+    const normalizedName = firstField[1]!.replace(/^\\+/, "").toLowerCase()
+    if (normalizedName === expectedLower) return false
+  }
+  return true
 }
 
 function updateSyncStateScheduledArtifacts(
@@ -751,7 +797,7 @@ function checkTargetWriteOwnership(
   if (expectedSha === undefined) {
     return `Refusing to overwrite ${targetPath}: sync-state.json receipt is missing a valid 64-hex sha256 digest.`
   }
-  if (resolve(trackedReceipt.path) !== resolve(targetPath)) {
+  if (!sameHostPath(trackedReceipt.path, targetPath)) {
     return `Refusing to overwrite ${targetPath}: sync-state.json receipt points to ${trackedReceipt.path}.`
   }
   if (actualSha === null || actualSha.toLowerCase() !== expectedSha) {
@@ -836,7 +882,7 @@ function verifyLiveOsRegistrationOwnership(options: {
     }
     return null
   }
-  if (isKnownAbsentSchedulerResult("win32", probe)) {
+  if (isWindowsTaskProvablyAbsent(probe, runCommand, env)) {
     return null
   }
   return `Could not verify existing Windows Scheduled Task ${WIN32_TASK_NAME} (exit ${probe.exitCode}): ${formatCommandFailure(probe)}`
@@ -1021,7 +1067,7 @@ export function unregisterScheduledCheck(options: {
       error: "schtasks.exe was not found on PATH; cannot unregister Windows Scheduled Task.",
     }
   }
-  if (del.exitCode !== 0 && !isKnownAbsentSchedulerResult("win32", del)) {
+  if (del.exitCode !== 0 && !isWindowsTaskProvablyAbsent(del, runCommand, env)) {
     return {
       ok: false,
       warnings,
@@ -1579,8 +1625,7 @@ export function removeManagedScheduledChecks(
     }
 
     const canonicalPath = resolve(canonicalTarget.path)
-    const resolvedArtifactPath = resolve(artifact.path)
-    if (resolvedArtifactPath !== canonicalPath) {
+    if (!sameHostPath(artifact.path, canonicalPath, platform)) {
       artifactOutcomes.push({
         ok: false,
         id: scheduleId,

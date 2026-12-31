@@ -207,3 +207,21 @@ test("prefixPluginPaths supports split toolkit layouts alongside private plugins
     assert.throws(() => prefixPluginPaths(PLUGIN_PATHS, badPrefix), /prefix/i, JSON.stringify(badPrefix))
   }
 })
+
+test("parsePluginLocation handles Windows network shares and ignores case only for Windows locations", () => {
+  const root = "\\\\server\\My Share\\kit"
+  for (const id of PLUGIN_IDS) {
+    const href = pluginUrl(root, id, "win32")
+    assert.ok(href.startsWith("file://server/"), href)
+    assert.deepEqual(parsePluginLocation(href), { pluginId: id, checkoutDir: root, layout: "workspace" })
+  }
+  assert.deepEqual(parsePluginLocation(`${root}\\packages\\done`), { pluginId: "done", checkoutDir: root, layout: "workspace" })
+  assert.deepEqual(parsePluginLocation("file://server/share/kit/plugins/v2/done/index.ts"),
+    { pluginId: "done", checkoutDir: "\\\\server\\share\\kit", layout: "legacy" })
+
+  assert.deepEqual(parsePluginLocation("file:///D:/Kit/Packages/Done/Index.ts"), { pluginId: "done", checkoutDir: "D:\\Kit", layout: "workspace" })
+  assert.deepEqual(parsePluginLocation("D:\\Kit\\Plugins\\V2\\Done"), { pluginId: "done", checkoutDir: "D:\\Kit", layout: "legacy" })
+  assert.deepEqual(parsePluginLocation("D:\\Kit\\plugins\\v2\\Custom"), { pluginId: "Custom", checkoutDir: "D:\\Kit", layout: "legacy" })
+  assert.equal(parsePluginLocation("/kit/Packages/Done"), null)
+  assert.equal(parsePluginLocation("/kit/Plugins/v2/done"), null)
+})

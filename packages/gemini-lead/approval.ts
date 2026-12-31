@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, parse, relative, sep } from "node:path"
 import type { PermissionRequest } from "./acp/client.ts"
 import type { Json, Params } from "./acp/connection.ts"
 import { EXPLICIT_MULTI_PATH_KEYS, EXPLICIT_SINGLE_PATH_KEYS, HEURISTIC_PATH_SUFFIX } from "@opencode-kit/core/edit-paths"
+import { pathSegments, rulePath } from "./platform-paths.ts"
 import { toolName } from "./step-writer.ts"
 
 /** These start or manage work that neither OpenCode nor the user can see, wait for or stop. The team does that work instead. */
@@ -74,7 +75,7 @@ function canonicalPath(value: unknown): string | undefined {
   const raw = concrete(value)
   if (raw === undefined || raw.includes("*") || raw.includes("\0") || !isAbsolute(raw)) return undefined
   const { root } = parse(raw)
-  const segments = raw.slice(root.length).split(sep)
+  const segments = pathSegments(raw.slice(root.length))
   let current = root
   let missingDepth = 0
   for (let i = 0; i < segments.length; i++) {
@@ -302,7 +303,7 @@ export function fileQuestions(asked: NativePermission, directory: string, projec
   const internal = (path: string) => contains(base, path) || (root !== parse(root).root && contains(root, path))
   const folders = asked.resources.filter(path => !internal(path))
     .map(path => join(statSync(path, { throwIfNoEntry: false })?.isDirectory() === true ? path : dirname(path), "*"))
-  const inside = (path: string) => relative(base, path) === "" ? "." : relative(base, path)
+  const inside = (path: string) => relative(base, path) === "" ? "." : rulePath(relative(base, path))
   return [
     ...(folders.length === 0 ? [] : [{ action: "external_directory", resources: [...new Set(folders)], metadata: asked.metadata }]),
     { ...asked, resources: asked.resources.flatMap(path => internal(path) ? localSpellings(inside(path)) : [path]) },

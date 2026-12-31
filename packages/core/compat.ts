@@ -1,5 +1,5 @@
 // Compatibility manifest, host detection and drift policy. Imports only Node built-ins.
-import { execFileSync, execSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process"
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process"
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs"
 import { join, posix, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -256,9 +256,11 @@ const nodeFs: CompatFs = {
   isFile: path => stat(path)?.isFile() === true,
   isDirectory: path => stat(path)?.isDirectory() === true,
   isExecutable: path => {
-    if (stat(path)?.isFile() !== true) return false
-    try { accessSync(path, constants.X_OK) } catch { return false }
-    return true
+    try {
+      if (stat(path)?.isFile() !== true) return false
+      accessSync(path, constants.X_OK)
+      return true
+    } catch { return false }
   },
   readText: path => {
     try { return readFileSync(path, "utf8") }
@@ -269,11 +271,75 @@ const nodeFs: CompatFs = {
   },
 }
 
+export type CliLaunch = {
+  readonly command: string
+  readonly args: readonly string[]
+  /** Set for `cmd.exe`, whose command line is already quoted. */
+  readonly windowsVerbatimArguments: boolean
+  /** False when `command` is an interpreter or shell, so the CLI may run as a descendant of the spawned process. */
+  readonly direct: boolean
+}
+
+export type CliLaunchOptions = {
+  readonly platform?: NodeJS.Platform
+  readonly env?: NodeJS.ProcessEnv
+  readonly fs?: Pick<CompatFs, "isFile" | "readText">
+}
+
+/** The final line of an npm command shim: an optional interpreter with flags, then the package's own entry point. */
+const NPM_SHIM_TARGET = /(?:("%_prog%"|\bnode(?:\.exe)?)[ \t]+([^"\r\n]*?))?"%(?:~dp0|dp0%)\\?([^"%\r\n]+)"[ \t]+%\*/gi
+
+function npmShimLaunch(script: string, args: readonly string[], fs: Pick<CompatFs, "isFile" | "readText">): CliLaunch | undefined {
+  const source = fs.readText(script)
+  if (source === undefined) return undefined
+  const match = [...source.matchAll(NPM_SHIM_TARGET)].at(-1)
+  if (match === undefined) return undefined
+  const [, interpreter, flags, relativeTarget] = match
+  const target = win32.join(win32.dirname(script), relativeTarget)
+  if (!fs.isFile(target)) return undefined
+  if (interpreter === undefined) {
+    return /\.exe$/i.test(target) ? { command: target, args, windowsVerbatimArguments: false, direct: true } : undefined
+  }
+  if (interpreter === '"%_prog%"' && !/"_prog=(?:[^"\r\n]*\\)?node(?:\.exe)?"/i.test(source)) return undefined
+  const nodeFlags = flags.split(/\s+/).filter(flag => flag !== "")
+  return { command: process.execPath, args: [...nodeFlags, target, ...args], windowsVerbatimArguments: false, direct: false }
+}
+
+function quoteForCmd(value: string): string {
+  // cmd.exe has no reliable escape for these inside a quoted /c command.
+  if (/["%\r\n\0]/.test(value)) throw new Error(`Cannot pass ${JSON.stringify(value)} to a Windows command script`)
+  return `"${value.replace(/\\+$/, "$&$&")}"`
+}
+
+/**
+ * How to start a CLI without a shell. Node refuses to spawn Windows `.cmd` and `.bat` files directly (`EINVAL`), so an npm
+ * shim is replaced by the program it starts and any other script runs through `cmd.exe`.
+ */
+export function resolveCliLaunch(binary: string, args: readonly string[], options: CliLaunchOptions = {}): CliLaunch {
+  const { platform = process.platform, env = process.env, fs = nodeFs } = options
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(binary)) {
+    return { command: binary, args, windowsVerbatimArguments: false, direct: true }
+  }
+  const shim = npmShimLaunch(binary, args, fs)
+  if (shim !== undefined) return shim
+  const comspec = setting(env, "COMSPEC", platform)
+  return {
+    command: comspec === undefined ? "cmd.exe" : comspec,
+    args: ["/d", "/v:off", "/s", "/c", `"${[binary, ...args].map(quoteForCmd).join(" ")}"`],
+    windowsVerbatimArguments: true,
+    direct: false,
+  }
+}
+
+/** Runs a CLI to completion and returns its standard output, handling Windows command scripts. */
+export function execCliSync(binary: string, args: readonly string[], options: ExecFileSyncOptionsWithStringEncoding): string {
+  const launch = resolveCliLaunch(binary, args, { env: options.env })
+  const launchOptions = { ...options, windowsVerbatimArguments: launch.windowsVerbatimArguments }
+  return execFileSync(launch.command, launch.args, launchOptions)
+}
+
 function nodeExec(binary: string, args: readonly string[], env: NodeJS.ProcessEnv): string {
-  const options: ExecFileSyncOptionsWithStringEncoding = { env, encoding: "utf8", timeout: VERSION_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] }
-  // Node refuses to start Windows command scripts without a shell.
-  if (/\.(?:cmd|bat)$/i.test(binary)) return execSync(`"${binary}" ${args.join(" ")}`, { ...options, shell: undefined })
-  return execFileSync(binary, args, options)
+  return execCliSync(binary, args, { env, encoding: "utf8", timeout: VERSION_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] })
 }
 
 function setting(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
@@ -283,28 +349,66 @@ function setting(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform
   return value === "" ? undefined : value
 }
 
-type Located = { readonly path: string } | { readonly missing: string }
+export type StockCliSource = "binaryPath" | "V2_TEST_BINARY_PATH" | "V2_TEST_APP_PATH" | "app" | "PATH"
 
-function locateBinary(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: CompatFs, binaryPath: string | undefined): Located {
+export type StockCliResolution =
+  | { readonly status: "found"; readonly path: string; readonly source: StockCliSource }
+  | {
+      readonly status: "missing"
+      /** The explicit setting that named a missing CLI; undefined when the default locations were searched. */
+      readonly source: StockCliSource | undefined
+      readonly checked: readonly string[]
+      readonly reason: string
+    }
+
+export type ResolveStockCliOptions = {
+  readonly binaryPath?: string
+  readonly platform?: NodeJS.Platform
+  readonly env?: NodeJS.ProcessEnv
+  readonly isExecutable?: (path: string) => boolean
+}
+
+/** `V2_TEST_APP_PATH` may name an app bundle, an installation directory or the CLI itself. */
+function appCandidates(app: string, platform: NodeJS.Platform): readonly string[] {
   const paths = platform === "win32" ? win32 : posix
-  const explicit = (path: string, source: string): Located =>
-    fs.isExecutable(path) ? { path } : { missing: `No executable OpenCode CLI at ${path} (from ${source})` }
+  const bundled = paths.join(app, MACOS_CLI)
+  if (platform === "darwin") return [bundled, paths.join(app, "opencode-cli"), app]
+  return [paths.join(app, platform === "win32" ? "opencode-cli.exe" : "opencode-cli"), bundled, app]
+}
 
-  if (binaryPath !== undefined) return explicit(binaryPath, "binaryPath")
+/**
+ * Finds the OpenCode CLI: `binaryPath`, `V2_TEST_BINARY_PATH`, `V2_TEST_APP_PATH`, the installed desktop app, then `PATH`.
+ * An explicit setting that names no executable is reported missing instead of giving way to another CLI.
+ */
+export function resolveStockCli(options: ResolveStockCliOptions = {}): StockCliResolution {
+  const { binaryPath, platform = process.platform, env = process.env, isExecutable = nodeFs.isExecutable } = options
+  const paths = platform === "win32" ? win32 : posix
+  const explicit = (candidates: readonly string[], source: StockCliSource): StockCliResolution => {
+    const path = candidates.find(isExecutable)
+    if (path !== undefined) return { status: "found", path, source }
+    return { status: "missing", source, checked: candidates, reason: `No executable OpenCode CLI at ${candidates.join(" or ")} (from ${source})` }
+  }
+
+  if (binaryPath !== undefined) return explicit([binaryPath], "binaryPath")
   const testBinary = setting(env, "V2_TEST_BINARY_PATH", platform)
-  if (testBinary !== undefined) return explicit(testBinary, "V2_TEST_BINARY_PATH")
+  if (testBinary !== undefined) return explicit([testBinary], "V2_TEST_BINARY_PATH")
   const testApp = setting(env, "V2_TEST_APP_PATH", platform)
-  if (testApp !== undefined) return explicit(platform === "darwin" ? paths.join(testApp, MACOS_CLI) : testApp, "V2_TEST_APP_PATH")
+  if (testApp !== undefined) return explicit(appCandidates(testApp, platform), "V2_TEST_APP_PATH")
 
+  const checked: string[] = []
+  const usable = (candidate: string): boolean => {
+    checked.push(candidate)
+    return isExecutable(candidate)
+  }
   if (platform === "darwin") {
     const bundled = paths.join(MACOS_APP, MACOS_CLI)
-    if (fs.isExecutable(bundled)) return { path: bundled }
+    if (usable(bundled)) return { status: "found", path: bundled, source: "app" }
   }
   if (platform === "win32") {
     const local = setting(env, "LOCALAPPDATA", platform)
     if (local !== undefined && win32.isAbsolute(local)) {
       const bundled = win32.join(local, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
-      if (fs.isExecutable(bundled)) return { path: bundled }
+      if (usable(bundled)) return { status: "found", path: bundled, source: "app" }
     }
   }
   const names = platform === "win32" ? ["opencode-cli.exe", "opencode.exe", "opencode-cli.cmd", "opencode.cmd"] : ["opencode-cli", "opencode"]
@@ -315,10 +419,13 @@ function locateBinary(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: Com
   for (const directory of directories) {
     for (const name of names) {
       const candidate = paths.join(directory, name)
-      if (fs.isExecutable(candidate)) return { path: candidate }
+      if (usable(candidate)) return { status: "found", path: candidate, source: "PATH" }
     }
   }
-  return { missing: `No OpenCode CLI found${platform === "darwin" ? ` in ${MACOS_APP} or` : ""} on PATH; set V2_TEST_BINARY_PATH to name one` }
+  return {
+    status: "missing", source: undefined, checked,
+    reason: `No OpenCode CLI found${platform === "darwin" ? ` in ${MACOS_APP} or` : ""} on PATH; set V2_TEST_BINARY_PATH to name one`,
+  }
 }
 
 function detectSurface(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: CompatFs): HostInfo["surface"] {
@@ -337,8 +444,8 @@ function detectSurface(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: Co
   return entries.some(directory => fs.isFile(posix.join(directory, "ai.opencode.desktop.desktop"))) ? "desktop" : "headless"
 }
 
-function readBinary(located: Located, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exec: NonNullable<DetectHostOptions["exec"]>): HostBinary {
-  if ("missing" in located) return { status: "missing", reason: located.missing }
+function readBinary(located: StockCliResolution, platform: NodeJS.Platform, env: NodeJS.ProcessEnv, exec: NonNullable<DetectHostOptions["exec"]>): HostBinary {
+  if (located.status === "missing") return { status: "missing", reason: located.reason }
   const { path } = located
   const minimal = Object.fromEntries(Object.entries(env).filter(([name]) => VERSION_ENVIRONMENT.has(platform === "win32" ? name.toUpperCase() : name)))
   let output: string
@@ -435,7 +542,7 @@ export function detectHost(options: DetectHostOptions = {}): HostInfo {
     return readPackage(fs, directory === undefined ? undefined : paths.join(directory, "package.json"))
   }
   const packages = Object.fromEntries(packageNames.map(name => [name, read(name)])) as Record<string, PackageRead>
-  const binary = readBinary(locateBinary(platform, env, fs, options.binaryPath), platform, env, exec)
+  const binary = readBinary(resolveStockCli({ platform, env, binaryPath: options.binaryPath, isExecutable: path => fs.isExecutable(path) }), platform, env, exec)
   return {
     platform,
     surface: detectSurface(platform, env, fs),

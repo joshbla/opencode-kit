@@ -379,10 +379,7 @@ export function createTrackedExec(tracker: ChildTracker): ExecFn {
     const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER
     return new Promise<ExecResult>((resolve, reject) => {
       let settled = false
-      const child = spawn(file, [...args], {
-        env: options.env,
-        stdio: ["ignore", "pipe", "ignore"],
-      })
+      const child = spawn(file, [...args], trackedSpawnOptions(options.env))
       const entry = tracker.track(child)
       const chunks: Buffer[] = []
       let totalBytes = 0
@@ -444,6 +441,14 @@ export function createTrackedExec(tracker: ChildTracker): ExecFn {
         }
       })
     })
+  }
+}
+
+export function trackedSpawnOptions(env: NodeJS.ProcessEnv | undefined) {
+  return {
+    env,
+    stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"],
+    windowsHide: true,
   }
 }
 

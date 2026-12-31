@@ -157,6 +157,7 @@ function formatCheckoutDir(prefix: string, isWindows: boolean): string {
 /**
  * Recognizes both workspace (`packages/...`) and legacy (`plugins/v2/<id>`) plugin URLs or filesystem paths.
  * Accepts optional trailing slashes or `/index.ts` entrypoint suffixes. Returns `null` for npm or unrelated specifiers.
+ * Windows drive and network-share locations match without regard to case.
  */
 export function parsePluginLocation(
   specifier: string,
@@ -168,8 +169,10 @@ export function parsePluginLocation(
   let isWindows = false
 
   if (specifier.startsWith("file:")) {
-    isWindows = /^file:\/\/\/[A-Za-z]:/i.test(specifier)
     try {
+      const url = new URL(specifier)
+      // A host names a Windows network share: file://server/share/...
+      isWindows = url.host !== "" || /^\/[A-Za-z]:/.test(url.pathname)
       rawPath = fileURLToPath(specifier, { windows: isWindows })
     } catch {
       return null
@@ -184,7 +187,9 @@ export function parsePluginLocation(
   }
 
   let normalized = rawPath.replaceAll("\\", "/").replace(/\/+$/, "")
-  if (normalized.endsWith("/index.ts")) {
+  const fold = (text: string) => isWindows ? text.toLowerCase() : text
+  const endsWith = (suffix: string) => fold(normalized.slice(-suffix.length)) === fold(suffix)
+  if (endsWith("/index.ts")) {
     normalized = normalized.slice(0, -"/index.ts".length)
   }
   if (normalized === "") return null
@@ -193,11 +198,11 @@ export function parsePluginLocation(
 
   // 1. Check workspace layout (longest relative path first so nested plugins match before parent packages).
   for (const [pluginId, relDir] of entries) {
-    if (normalized === relDir) {
+    if (fold(normalized) === fold(relDir)) {
       return { pluginId, checkoutDir: "", layout: "workspace" }
     }
     const suffix = `/${relDir}`
-    if (normalized.endsWith(suffix)) {
+    if (endsWith(suffix)) {
       const prefix = normalized.slice(0, normalized.length - suffix.length)
       return {
         pluginId,
@@ -208,26 +213,15 @@ export function parsePluginLocation(
   }
 
   // 2. Check legacy `plugins/v2/<id>` layout.
-  const legacyMarker = "/plugins/v2/"
-  const markerIndex = normalized.lastIndexOf(legacyMarker)
-  if (markerIndex !== -1) {
-    const rest = normalized.slice(markerIndex + legacyMarker.length)
-    if (rest !== "" && !rest.includes("/")) {
-      const prefix = normalized.slice(0, markerIndex)
-      return {
-        pluginId: rest,
-        checkoutDir: formatCheckoutDir(prefix, isWindows),
-        layout: "legacy",
-      }
-    }
-  } else if (normalized.startsWith("plugins/v2/")) {
-    const rest = normalized.slice("plugins/v2/".length)
-    if (rest !== "" && !rest.includes("/")) {
-      return {
-        pluginId: rest,
-        checkoutDir: "",
-        layout: "legacy",
-      }
+  const legacy = (isWindows ? /^(?:(.*)\/)?plugins\/v2\/([^/]+)$/is : /^(?:(.*)\/)?plugins\/v2\/([^/]+)$/s).exec(normalized)
+  if (legacy !== null) {
+    const prefix: string | undefined = legacy[1]
+    const name = legacy[2]
+    const known = isWindows ? entries.find(([id]) => fold(id) === fold(name)) : undefined
+    return {
+      pluginId: known === undefined ? name : known[0],
+      checkoutDir: prefix === undefined ? "" : formatCheckoutDir(prefix, isWindows),
+      layout: "legacy",
     }
   }
 

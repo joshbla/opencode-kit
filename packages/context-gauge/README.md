@@ -1,6 +1,6 @@
 # Desktop Context Gauge Override
 
-Desktop `plugins-override/context` override for OpenCode 2.6.7. Upstream fix belongs in OpenCode (`scan_usage_range` in Desktop and `lastAssistantWithUsage` in the TUI client).
+Desktop `plugins-override/context` override for OpenCode 2.7.0. Upstream fix belongs in OpenCode (`scan_usage_range` in Desktop and `lastAssistantWithUsage` in the TUI client).
 
 ## Symptom
 
@@ -49,7 +49,11 @@ node packages/context-gauge/installer.ts check
 node packages/context-gauge/installer.ts uninstall
 ```
 
-The installer writes a `.opencode-context-gauge-override` marker inside the target folder and refuses to overwrite or delete any nonempty directory that lacks it (preventing accidental removal of an unrelated folder or a third-party `context` override). When `--target` is passed without an explicit version or the OpenCode app binary is absent, the installer and checker report the OpenCode version as explicitly **unverified** rather than verified.
+The installer writes a `.opencode-context-gauge-override` marker inside the target folder and refuses to overwrite or delete any nonempty directory that lacks it (preventing accidental removal of an unrelated folder or a third-party `context` override). It checks again once the folder is moved aside, and puts it back instead of deleting it if the marker is gone or anything was added or changed meanwhile. `--check` and `--remove` work as other names for `check` and `uninstall`.
+
+The files are first written to a hidden folder beside the target and then renamed into place, so a failed install leaves the previous copy as it was. If Windows reports the files as in use, close OpenCode Desktop completely and try again.
+
+The installer and checker compare the installed OpenCode with the pinned version on macOS, Windows and Linux. They look in Desktop's usual place, then on `PATH`; `V2_TEST_APP_PATH` (the app's folder or its CLI program) or `V2_TEST_BINARY_PATH` names another installation. A different version is refused. The version is reported as **unverified** when no OpenCode CLI can be found or read, or when `--target` names a folder other than the default one below.
 
 Default target paths (stable Desktop channel; pass `--target <dir>` for other channels or scratch checks):
 

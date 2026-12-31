@@ -14,6 +14,7 @@ import {
   defaultStatePath,
   formatDuration,
   isInsideNodeModules,
+  killWindowsProcessTree,
   latestTokens,
   mediaExitError,
   parseMessageID,
@@ -733,4 +734,21 @@ test("spawnMediaProcess supports custom binary consumers, paused-pipe failure te
   assert.throws(() => spawnMediaProcess("", []), /non-empty binary/)
   assert.throws(() => spawnMediaProcess(process.execPath, [], { timeoutMs: 0 }), RangeError)
   assert.throws(() => spawnMediaProcess(process.execPath, [], { killGraceMs: -1 }), RangeError)
+})
+
+test("streamMediaLines strips the carriage return of CRLF output", async () => {
+  const lines: string[] = []
+  await streamMediaLines(process.execPath, ["-e", "process.stdout.write('a\\r\\n\\r\\nb\\rc\\r\\nlast\\r')"], line => lines.push(line))
+  assert.deepEqual(lines, ["a", "", "b\rc", "last"])
+})
+
+test("killWindowsProcessTree ends the tree and kills only the child when taskkill fails", () => {
+  const attempt = (error: unknown) => {
+    const calls: unknown[] = []
+    const child = { pid: 42, kill: (signal?: NodeJS.Signals | number) => { calls.push(signal); return true } }
+    killWindowsProcessTree(child, (args, done) => { calls.push(args); done(error) })
+    return calls
+  }
+  assert.deepEqual(attempt(null), [["/PID", "42", "/T", "/F"]])
+  assert.deepEqual(attempt(new Error("missing")), [["/PID", "42", "/T", "/F"], "SIGKILL"])
 })

@@ -1179,6 +1179,16 @@ test("resolveNativeOpencodeBinary prefers Windows Desktop opencode-cli.exe over 
   assert.equal(overridden.ok, true)
   if (overridden.ok) assert.equal(overridden.path, overrideBin)
 
+  const overrideDir = join(root, "override-dir")
+  const overrideDirBin = join(overrideDir, "opencode-cli.exe")
+  put(overrideDirBin, "MZ-override-dir-native-binary-payload")
+  const overriddenFromDir = resolveNativeOpencodeBinary(root, {
+    platform: "win32",
+    env: { V2_TEST_APP_PATH: overrideDir, LOCALAPPDATA: localAppData, PATH: npmBin },
+  })
+  assert.equal(overriddenFromDir.ok, true)
+  if (overriddenFromDir.ok) assert.equal(overriddenFromDir.path, overrideDirBin)
+
   const missingOverride = resolveNativeOpencodeBinary(root, {
     platform: "win32",
     env: { V2_TEST_APP_PATH: join(root, "missing-override.exe"), LOCALAPPDATA: localAppData, PATH: npmBin },
@@ -1190,5 +1200,5 @@ test("resolveNativeOpencodeBinary prefers Windows Desktop opencode-cli.exe over 
     env: { LOCALAPPDATA: join(root, "MissingLocal"), PATH: npmBin },
   })
   assert.equal(shimOnly.ok, false)
-  if (!shimOnly.ok) assert.match(shimOnly.reason, /XDG-stripping launcher\/CLI shim/)
+  if (!shimOnly.ok) assert.match(shimOnly.reason, /Native OpenCode binary not found/)
 })

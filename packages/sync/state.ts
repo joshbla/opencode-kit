@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep, win32 } from "node:path"
 import { shellQuote } from "@opencode-kit/remote-run/ssh"
 
 export const SYNC_STATE_SCHEMA_VERSION = 1 as const
@@ -93,6 +93,95 @@ export function sha256File(filePath: string): string | null {
 }
 
 const MAX_LINKS = 40
+
+const WINDOWS_RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"])
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms)
+}
+
+/**
+ * Bounded synchronous rename helper that retries transient Windows antivirus/indexer
+ * sharing violations (`EPERM`, `EBUSY`, `EACCES`). On POSIX, performs a single rename.
+ */
+export function renameWithRetrySync(
+  oldPath: string,
+  newPath: string,
+  options: {
+    readonly maxAttempts?: number
+    readonly baseDelayMs?: number
+    readonly platform?: NodeJS.Platform
+    readonly rename?: (from: string, to: string) => void
+  } = {},
+): void {
+  const {
+    maxAttempts = 6,
+    baseDelayMs = 15,
+    platform = process.platform,
+    rename = renameSync,
+  } = options
+  if (platform !== "win32" || maxAttempts <= 1) {
+    rename(oldPath, newPath)
+    return
+  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      rename(oldPath, newPath)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (attempt >= maxAttempts || code === undefined || !WINDOWS_RETRYABLE_RENAME_CODES.has(code)) {
+        throw error
+      }
+      sleepSync(baseDelayMs * attempt)
+    }
+  }
+}
+
+function isWindowsDriveOrUnc(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")
+}
+
+/** Resolves a path for host comparison, case-folding on Windows. */
+export function hostPathKey(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  const resolved =
+    platform === process.platform
+      ? resolve(filePath)
+      : platform === "win32" && isWindowsDriveOrUnc(filePath)
+        ? win32.resolve(filePath)
+        : platform !== "win32" && filePath.startsWith("/")
+          ? posix.resolve(filePath)
+          : resolve(filePath)
+  return platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * Compares two host paths for equality using `realpathSync.native` when on the active host
+ * (falling back to lexical normalization for missing paths) and case-folding on `win32`.
+ */
+export function sameHostPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  const keyA = hostPathKey(a, platform)
+  const keyB = hostPathKey(b, platform)
+  if (keyA === keyB) return true
+  if (platform !== process.platform) return false
+  const canonicalize = (target: string): string => {
+    const abs = resolve(target)
+    try {
+      const real = realpathSync.native(abs)
+      return platform === "win32" ? real.toLowerCase() : real
+    } catch {
+      try {
+        const partial = canonicalPath(abs)
+        return platform === "win32" ? partial.toLowerCase() : partial
+      } catch {
+        return platform === "win32" ? abs.toLowerCase() : abs
+      }
+    }
+  }
+  return canonicalize(a) === canonicalize(b)
+}
 
 /** The real location of a path, resolved as far down as it exists. */
 function canonicalPath(path: string): string {
@@ -304,7 +393,7 @@ export function atomicWriteFile(filePath: string, content: string | Uint8Array, 
     // The umask can remove bits from the mode a file is created with on POSIX.
     // On Windows, chmodSync only toggles the DOS read-only bit and does not set NTFS ACLs.
     if (options.mode !== undefined && process.platform !== "win32") chmodSync(temporary, mode)
-    renameSync(temporary, filePath)
+    renameWithRetrySync(temporary, filePath)
   } catch (error) {
     rmSync(temporary, { force: true })
     throw error
@@ -331,7 +420,7 @@ function checkBackupPath(backupDir: string, rootBoundary: string | undefined): v
     const root = resolve(rootBoundary)
     const inside = relative(root, target)
     if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`The backup folder ${target} is outside ${root}`)
-    for (let path = target; path !== root;) paths.unshift(path = dirname(path))
+    for (let path = target; !sameHostPath(path, root) && path !== dirname(path);) paths.unshift(path = dirname(path))
   }
   for (const path of paths) {
     const info = lstatSync(path, { throwIfNoEntry: false })
@@ -494,10 +583,16 @@ const PROTECTED_USER_BASENAMES = new Set([
 
 const PROTECTED_CONFIG_SUBDIRS = new Set(["secrets", "backups"])
 
-export function isInsideOrEqual(parentDir: string, candidatePath: string): boolean {
-  const rel = relative(parentDir, candidatePath)
+export function isInsideOrEqual(
+  parentDir: string,
+  candidatePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const useWin32 = platform === "win32" && (process.platform === "win32" || isWindowsDriveOrUnc(parentDir) || isWindowsDriveOrUnc(candidatePath))
+  const pathMod = useWin32 ? win32 : platform === process.platform ? { relative, sep, isAbsolute } : posix
+  const rel = pathMod.relative(parentDir, candidatePath)
   if (rel === "") return true
-  return !rel.startsWith("..") && !isAbsolute(rel)
+  return rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel)
 }
 
 function isProtectedDatabaseBasename(lowerBase: string): boolean {
@@ -514,7 +609,7 @@ function isProtectedDatabaseBasename(lowerBase: string): boolean {
 
 function checkProtectedSinglePath(resolvedTarget: string, resolvedConfigDir: string): boolean {
   // Never remove the configDir itself, its ancestors, or filesystem root.
-  if (resolvedTarget === resolvedConfigDir || resolvedTarget === dirname(resolvedTarget)) {
+  if (sameHostPath(resolvedTarget, resolvedConfigDir) || resolvedTarget === dirname(resolvedTarget)) {
     return true
   }
   if (isInsideOrEqual(resolvedTarget, resolvedConfigDir)) {
@@ -552,13 +647,13 @@ export function isProtectedUserPath(targetPath: string, configDir: string): bool
 
   const realConfig = (() => {
     try {
-      return existsSync(resolvedConfigDir) ? realpathSync(resolvedConfigDir) : resolvedConfigDir
+      return existsSync(resolvedConfigDir) ? realpathSync.native(resolvedConfigDir) : resolvedConfigDir
     } catch {
       return resolvedConfigDir
     }
   })()
 
-  if (realConfig !== resolvedConfigDir && checkProtectedSinglePath(resolvedTarget, realConfig)) {
+  if (!sameHostPath(realConfig, resolvedConfigDir) && checkProtectedSinglePath(resolvedTarget, realConfig)) {
     return true
   }
 
@@ -578,7 +673,7 @@ export function isProtectedUserPath(targetPath: string, configDir: string): bool
         return true
       }
     }
-    const realTarget = realpathSync(resolvedTarget)
+    const realTarget = realpathSync.native(resolvedTarget)
     if (
       checkProtectedSinglePath(realTarget, resolvedConfigDir) ||
       checkProtectedSinglePath(realTarget, realConfig)
@@ -588,7 +683,7 @@ export function isProtectedUserPath(targetPath: string, configDir: string): bool
   } catch {
     try {
       const parentDir = dirname(resolvedTarget)
-      const realParent = realpathSync(parentDir)
+      const realParent = realpathSync.native(parentDir)
       const resolvedThroughParent = join(realParent, basename(resolvedTarget))
       if (
         checkProtectedSinglePath(resolvedThroughParent, resolvedConfigDir) ||

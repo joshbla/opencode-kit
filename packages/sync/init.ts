@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { extendPluginPaths, isKnownPluginId, parsePluginLocation, pluginDir, type PluginPathMap } from "@opencode-kit/core/plugin-paths"
+import { extendPluginPaths, isKnownPluginId, pluginDir, type PluginPathMap } from "@opencode-kit/core/plugin-paths"
 import { resolveXdgPaths, type XdgPaths } from "@opencode-kit/core/runtime"
 import {
   ARCHITECTURES, CompileError, compileMachineConfig, machinePaths, parseJsonc, pathsOf, PLATFORMS, validateMachineManifest,
@@ -12,8 +12,19 @@ import { invalidPluginId, parsePluginEntry, rawPluginEntries, readPluginEntries,
 import { buildSyncInstructions, findLegacyMachineRulesPath, hasLocalMachineRulesFile } from "./instructions.ts"
 import { compareConfigParity } from "./parity.ts"
 import { createHostProbes, detectSurface } from "./probes.ts"
-import { lossyItem as lossy, resolveToolkitDir, reviewItem as review, type ExistingPlugin, type HumanChecklistItem, type InitHost as Host, type JsonObject as Json, type SyncSite } from "./site.ts"
-import { atomicWriteFile, createPrivateBackup, machineManifestPath, readSafeTextFile } from "./state.ts"
+import {
+  lossyItem as lossy,
+  parseSitePluginLocation,
+  resolveSitePluginPaths,
+  resolveToolkitDir,
+  reviewItem as review,
+  type ExistingPlugin,
+  type HumanChecklistItem,
+  type InitHost as Host,
+  type JsonObject as Json,
+  type SyncSite,
+} from "./site.ts"
+import { atomicWriteFile, createPrivateBackup, machineManifestPath, readSafeTextFile, sameHostPath } from "./state.ts"
 
 export type { HumanChecklistItem }
 export type InitOptions = {
@@ -61,7 +72,11 @@ const messageOf = (error: unknown) => error instanceof Error ? error.message : S
 
 // ---- Reading an existing configuration ----
 
-function pluginsOf(config: Json, pluginPaths: PluginPathMap): { readonly plugins: ExistingPlugin[]; readonly invalidIds: readonly string[] } {
+function pluginsOf(
+  config: Json,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): { readonly plugins: ExistingPlugin[]; readonly invalidIds: readonly string[] } {
   const invalidIds: string[] = []
   const plugins = rawPluginEntries(config).map((entry, index) => {
     const parsedEntry = parsePluginEntry(entry)
@@ -75,7 +90,7 @@ function pluginsOf(config: Json, pluginPaths: PluginPathMap): { readonly plugins
       }
     }
     const { spec: source, options } = parsedEntry
-    const parsed = parsePluginLocation(source, pluginPaths)
+    const parsed = parseSitePluginLocation(source, pluginPaths, fallbackPluginPaths)
     if (parsed !== null) {
       return {
         name: parsed.pluginId,
@@ -109,15 +124,16 @@ function hasGui(
 ): boolean {
   const known = isKnownPluginId(plugin, pluginPaths)
   const hasExplicitSitePath = sitePluginPaths !== undefined && Object.hasOwn(sitePluginPaths, plugin)
+  const hasSplitToolkit = !sameHostPath(toolkitDir, checkoutDir)
   const candidates = [
     ...(known
       ? [
           pluginDir(checkoutDir, plugin, undefined, pluginPaths),
-          ...(toolkitDir !== checkoutDir && !hasExplicitSitePath ? [pluginDir(toolkitDir, plugin, undefined, pluginPaths)] : []),
+          ...(hasSplitToolkit && !hasExplicitSitePath ? [pluginDir(toolkitDir, plugin, undefined, pluginPaths)] : []),
         ]
       : [
           join(checkoutDir, "packages", plugin),
-          ...(toolkitDir !== checkoutDir ? [join(toolkitDir, "packages", plugin)] : []),
+          ...(hasSplitToolkit ? [join(toolkitDir, "packages", plugin)] : []),
         ]),
     join(checkoutDir, "plugins", "v2", plugin),
   ]
@@ -163,10 +179,11 @@ function machineChecklist(manifest: MachineManifest, wanted: CompiledMachine, ho
     items.push({ category: "os-permission", title: "Allow notifications", detail: "Allow notifications from OpenCode Pages when macOS asks, or in System Settings under Notifications." })
   }
   if (surface === "desktop") {
-    const pluginPaths = extendPluginPaths(site.pluginPaths)
+    const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+    const basePluginPaths = extendPluginPaths(site.pluginPaths)
     const gui = readPluginEntries(wanted.config)
-      .map(({ spec }) => parsePluginLocation(spec, pluginPaths)?.pluginId ?? spec.split("/").at(-1)!)
-      .filter(plugin => hasGui(checkoutDir, toolkitDir, plugin, pluginPaths, site.pluginPaths))
+      .map(({ spec }) => parseSitePluginLocation(spec, splitPluginPaths, basePluginPaths)?.pluginId ?? spec.split("/").at(-1)!)
+      .filter(plugin => hasGui(checkoutDir, toolkitDir, plugin, basePluginPaths, site.pluginPaths))
     const trusted = [...new Set([...gui, ...wanted.requiredDesktopOverrides])]
     if (trusted.length > 0) items.push({ category: "desktop-trust", title: "Trust the Desktop plugins", detail: `Approve these in OpenCode Desktop when it asks, and again after their files change: ${trusted.join(", ")}.` })
   }
@@ -280,24 +297,47 @@ export function initMachine(options: InitOptions): InitResult {
 
   const standard = machinePaths({ platform, homeDir })
   // Only this machine's own user has an environment that says where its files are.
-  const current = platform === process.platform && homeDir === homedir() ? resolveXdgPaths(process.env, platform, homeDir) : standard
+  const current = platform === process.platform && sameHostPath(homeDir, homedir(), platform) ? resolveXdgPaths(process.env, platform, homeDir) : standard
   const paths: XdgPaths = {
     ...standard, config: configDir,
     data: options.dataDir === undefined ? current.data : options.dataDir,
     state: options.stateDir === undefined ? current.state : options.stateDir,
   }
   const xdg = {
-    ...(paths.config === standard.config ? {} : { configDir: paths.config }),
-    ...(paths.data === standard.data ? {} : { dataDir: paths.data }),
-    ...(paths.state === standard.state ? {} : { stateDir: paths.state }),
+    ...(sameHostPath(paths.config, standard.config, platform) ? {} : { configDir: paths.config }),
+    ...(sameHostPath(paths.data, standard.data, platform) ? {} : { dataDir: paths.data }),
+    ...(sameHostPath(paths.state, standard.state, platform) ? {} : { stateDir: paths.state }),
   }
   const checklist: HumanChecklistItem[] = []
   const warnings: string[] = []
   const blockingReasons: string[] = []
   const host: Host = { platform, surface, homeDir, checkoutDir, paths, probes, checklist, warnings, blockingReasons }
 
-  const existingPath = fromExisting === undefined || fromExisting === false ? undefined : fromExisting === true ? join(configDir, "opencode.jsonc") : fromExisting
+  let existingPath: string | undefined
+  if (fromExisting === true) {
+    const jsoncPath = join(configDir, "opencode.jsonc")
+    const jsonPath = join(configDir, "opencode.json")
+    const hasJsonc = lstatSync(jsoncPath, { throwIfNoEntry: false }) !== undefined
+    const hasJson = lstatSync(jsonPath, { throwIfNoEntry: false }) !== undefined
+    if (hasJsonc && hasJson) {
+      lossy(
+        host,
+        "Both opencode.jsonc and opencode.json exist",
+        `Found both ${jsoncPath} and ${jsonPath}. Pass --from-existing <path> explicitly or remove the unused file before importing.`,
+      )
+      existingPath = jsoncPath
+    } else if (!hasJsonc && hasJson) {
+      existingPath = jsonPath
+    } else {
+      existingPath = jsoncPath
+    }
+  } else if (typeof fromExisting === "string") {
+    existingPath = fromExisting
+  }
   const existing = existingPath === undefined ? undefined : readExisting(existingPath, configDir)
+  const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+  const basePluginPaths = extendPluginPaths(site.pluginPaths)
+  const reportedSectionIssues = new Set<string>()
   let preset: string | undefined
   let accounts: unknown
   let packs: Record<string, PackSelection> = {}
@@ -307,11 +347,10 @@ export function initMachine(options: InitOptions): InitResult {
     accounts = site.accounts?.initial(host, preset)
   } else {
     for (const issue of validateConfigSections(existing, "existing")) {
-      if (issue.section === "plugin") {
-        lossy(host, `Invalid existing configuration: ${issue.section} ${issue.key}`, issue.detail)
-      }
+      reportedSectionIssues.add(`${issue.section}\0${issue.key}\0${issue.detail}`)
+      lossy(host, `Invalid existing configuration: ${issue.section} ${issue.key}`, issue.detail)
     }
-    const { plugins, invalidIds } = pluginsOf(existing, extendPluginPaths(site.pluginPaths))
+    const { plugins, invalidIds } = pluginsOf(existing, splitPluginPaths, basePluginPaths)
     for (const id of invalidIds) {
       lossy(host, `Invalid plugin entry: ${id}`, "The existing configuration contains a malformed plugin entry.")
     }
@@ -321,7 +360,7 @@ export function initMachine(options: InitOptions): InitResult {
     accounts = imported.accounts
     packs = imported.packs
     binaries = imported.binaries
-    const others = [...new Set(plugins.flatMap(plugin => plugin.checkout === undefined || plugin.checkout === checkoutDir ? [] : [plugin.checkout]))]
+    const others = [...new Set(plugins.flatMap(plugin => plugin.checkout === undefined || sameHostPath(plugin.checkout, checkoutDir, platform) ? [] : [plugin.checkout]))]
     if (others.length > 0) warnings.push(`The existing configuration loads plugins from ${others.join(", ")}; the new one will load them from ${checkoutDir}`)
   }
 
@@ -337,7 +376,15 @@ export function initMachine(options: InitOptions): InitResult {
     checklist.push(...machineChecklist(manifest, wanted, host, site))
     if (existing !== undefined) {
       site.legacyImport?.review?.(existing, manifest, host)
-      for (const { section, key, detail } of compareConfigParity(existing, wanted.config, { parity: site.parity, pluginPaths: site.pluginPaths }).discrepancies) lossy(host, `Differs from the existing configuration: ${section} ${key}`, detail)
+      for (const { section, key, detail } of compareConfigParity(existing, wanted.config, {
+        parity: site.parity,
+        pluginPaths: site.pluginPaths,
+        toolkitDir: site.toolkitDir,
+        checkoutDir,
+      }).discrepancies) {
+        if (reportedSectionIssues.has(`${section}\0${key}\0${detail}`)) continue
+        lossy(host, `Differs from the existing configuration: ${section} ${key}`, detail)
+      }
     }
   }
 

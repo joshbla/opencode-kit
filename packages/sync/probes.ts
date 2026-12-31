@@ -22,10 +22,16 @@ function variable(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platfor
   return Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
 }
 
+const WINDOWS_LAUNCHABLE_EXTENSIONS = new Set([".exe", ".com", ".cmd", ".bat"])
+const DEFAULT_WINDOWS_PATHEXT = [".com", ".exe", ".bat", ".cmd"] as const
+
 export function isExecutableFile(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     if (!statSync(filePath).isFile()) return false
-    if (platform !== "win32") accessSync(filePath, constants.X_OK)
+    if (platform === "win32") {
+      return WINDOWS_LAUNCHABLE_EXTENSIONS.has(win32.extname(filePath).toLowerCase())
+    }
+    accessSync(filePath, constants.X_OK)
     return true
   } catch {
     return false
@@ -42,10 +48,15 @@ export function resolveOnPath(name: string, options: HostProbesOptions = {}): st
   let names = [name]
   if (platform === "win32") {
     const configured = variable(env, "PATHEXT", platform)
-    const extensions = (configured === undefined || configured.trim() === "" ? ".COM;.EXE;.BAT;.CMD" : configured)
-      .split(";").map(extension => extension.trim().toLowerCase()).filter(extension => /^\.[a-z0-9]+$/.test(extension))
-    // A file without a listed extension, such as npm's POSIX launcher beside npx.cmd, cannot be started on Windows.
-    if (!extensions.includes(win32.extname(name).toLowerCase())) names = extensions.map(extension => `${name}${extension}`)
+    const filtered = (configured === undefined || configured.trim() === "" ? DEFAULT_WINDOWS_PATHEXT.join(";") : configured)
+      .split(";")
+      .map(extension => extension.trim().toLowerCase())
+      .filter(extension => WINDOWS_LAUNCHABLE_EXTENSIONS.has(extension))
+    const extensions = filtered.length > 0 ? filtered : [...DEFAULT_WINDOWS_PATHEXT]
+    // Only launchable Windows extensions (.exe, .com, .cmd, .bat) can be executed directly on Windows.
+    if (!WINDOWS_LAUNCHABLE_EXTENSIONS.has(win32.extname(name).toLowerCase())) {
+      names = extensions.map(extension => `${name}${extension}`)
+    }
   }
   for (const entry of search) {
     const directory = platform === "win32" ? entry.trim().replace(/^"(.*)"$/, "$1") : entry

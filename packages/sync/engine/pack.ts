@@ -43,6 +43,8 @@ export type PackRequirements = {
   readonly patches?: boolean
   /** IDs from the shim installer, which knows the script behind each. */
   readonly cliShims?: readonly string[]
+  /** Checkout-relative regular files (e.g. `.env.local`) that must exist when this pack is active. */
+  readonly checkoutFiles?: readonly string[]
 }
 
 /** `Accounts` is whatever the site's accounts hook synthesizes. */

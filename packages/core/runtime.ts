@@ -1,6 +1,7 @@
 // Host-module-pure shared runtime primitives for OpenCode V2 plugins and tools.
 // Imports only Node built-ins, relative modules, and erased `import type` references.
 import { randomBytes } from "node:crypto"
+import { lstatSync, realpathSync, renameSync, rmdirSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
 import { posix, win32 } from "node:path"
 import type { SessionMessage } from "@opencode/schema/session-message"
@@ -268,6 +269,97 @@ export function defaultDataPath(
   home: string = homedir(),
 ): string {
   return resolveDefaultSubpath(resolveXdgPaths(env, platform, home).data, relative, platform, "defaultDataPath")
+}
+
+// ---- Cross-platform path comparison and filesystem operations ----
+
+function canonicalHostPath(value: string, platform: NodeJS.Platform): string {
+  let resolved: string
+  try {
+    resolved = realpathSync.native(value)
+  } catch {
+    resolved = pathModuleFor(platform).resolve(value)
+  }
+  return platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+/** True when both paths name the same location after resolving links; ignores case on Windows. Missing paths compare lexically. */
+export function sameHostPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  return canonicalHostPath(a, platform) === canonicalHostPath(b, platform)
+}
+
+/** True when `child` is `parent` or lies below it. Purely lexical: resolve links first when they matter. */
+export function isInsideDirectory(parent: string, child: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pathOps = pathModuleFor(platform)
+  const rel = platform === "win32"
+    ? pathOps.relative(parent.toLowerCase(), child.toLowerCase())
+    : pathOps.relative(parent, child)
+  return rel !== ".." && !rel.startsWith(`..${pathOps.sep}`) && !pathOps.isAbsolute(rel)
+}
+
+/** Like `isAbsolute`, but on Windows requires a drive or UNC root, so `/opt/x` and `\x` do not depend on the current drive. */
+export function isStrictAbsolutePath(value: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== "win32") return posix.isAbsolute(value)
+  return win32.isAbsolute(value) && (/^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value))
+}
+
+const RENAME_ATTEMPTS = 10
+const RENAME_MAX_DELAY_MS = 200
+
+function hasErrorCode(error: unknown, codes: readonly string[]): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code !== undefined && codes.includes(code)
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+export type RenameOperations = {
+  readonly rename: (src: string, dest: string) => void
+  readonly sleep: (ms: number) => void
+}
+
+/** Renames a file, retrying for about a second on Windows, where scanners and open handles cause short-lived failures. */
+export function renameWithRetrySync(
+  src: string,
+  dest: string,
+  platform: NodeJS.Platform = process.platform,
+  { rename, sleep }: RenameOperations = { rename: renameSync, sleep: sleepSync },
+): void {
+  const attempts = platform === "win32" ? RENAME_ATTEMPTS : 1
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      rename(src, dest)
+      return
+    } catch (error) {
+      if (attempt >= attempts || !hasErrorCode(error, ["EPERM", "EBUSY", "EACCES"])) throw error
+      sleep(Math.min(10 * 2 ** (attempt - 1), RENAME_MAX_DELAY_MS))
+    }
+  }
+}
+
+export type UnlinkOperations = {
+  readonly unlink: (path: string) => void
+  readonly rmdir: (path: string) => void
+}
+
+/** Removes a symbolic link or Windows junction without touching its target. Refuses anything that is not a link. */
+export function removeLinkOrJunctionSync(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+  { unlink, rmdir }: UnlinkOperations = { unlink: unlinkSync, rmdir: rmdirSync },
+): void {
+  if (!lstatSync(targetPath).isSymbolicLink()) {
+    throw new Error(`Refusing to remove ${targetPath}: it is not a symbolic link or junction`)
+  }
+  try {
+    unlink(targetPath)
+  } catch (error) {
+    if (platform !== "win32" || !hasErrorCode(error, ["EPERM", "EISDIR", "EACCES"])) throw error
+    // A directory link is removed as a directory; rmdir never recurses into the target.
+    rmdir(targetPath)
+  }
 }
 
 const NODE_MODULES_SEGMENT = /(?:^|[\\/])node_modules(?:[\\/]|$)/

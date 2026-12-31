@@ -22,15 +22,15 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path"
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -44,8 +44,6 @@ import {
 import { detectHost as defaultDetectHost, type HostInfo } from "@opencode-kit/core/compat"
 import {
   extendPluginPaths,
-  isLegacyPluginUrl,
-  parsePluginLocation,
   pluginDir,
   type PluginPathMap,
 } from "@opencode-kit/core/plugin-paths"
@@ -69,7 +67,14 @@ import {
   type CliShimDefinition,
   type CliShimId,
 } from "./cli-shims.ts"
-import { readPluginEntries } from "./config-layout.ts"
+import {
+  isActionPatternDenied,
+  isAgentDisabled,
+  readAgents,
+  readPermissionRules,
+  readPluginEntries,
+  readPolicies,
+} from "./config-layout.ts"
 import {
   backupUnmanagedInstructionFiles,
   buildSyncInstructions,
@@ -113,9 +118,14 @@ import {
   assertSafeBackupDir,
   atomicWriteFile,
   createPrivateBackup,
+  hostPathKey,
+  isInsideOrEqual,
   machineManifestPath,
+  quotePowerShellLiteral,
   readSafeTextFile,
   readSyncState,
+  renameWithRetrySync,
+  sameHostPath,
   sha256SafeFile,
   sha256Text,
   SYNC_STATE_SCHEMA_VERSION,
@@ -129,8 +139,10 @@ import {
   type SyncState,
 } from "./state.ts"
 import {
+  parseSitePluginLocation,
   patchesOf,
   resolveLegacySkillSourceDirs,
+  resolveSitePluginPaths,
   resolveToolkitDir,
   type PatchApplyResult,
   type PatchCheckResult,
@@ -221,6 +233,7 @@ export type ApplyOptions = {
   /** Pre-bootstrap `package-lock.json` sha256 passed by `scripts/oc-sync.ts` for drift verification. */
   readonly bootstrapLockfileHash?: string | null
   readonly binDir?: string
+  readonly env?: NodeJS.ProcessEnv
   readonly probes?: CompileProbes
   readonly deps?: ApplyDependencies
 }
@@ -249,7 +262,7 @@ export type ApplyResult = {
 
 const EXPECTED_SCHEMA_URL = "https://opencode.ai/config.json"
 const EXPECTED_FIRST_POLICY = { action: "provider.use", resource: "*", effect: "deny" } as const
-const SECRET_OPTION_KEYS = new Set(["secretFile", "appTokenFile", "userKeyFile"])
+const SECRET_OPTION_KEYS = new Set(["secretFile", "apiKeyFile", "appTokenFile", "userKeyFile"])
 const SERVICE_RESTART_TIMEOUT_MS = 30_000
 const MODEL_CHECK_TIMEOUT_MS = 30_000
 const MODEL_CHECK_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
@@ -276,23 +289,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function isInsideOrEqual(parentDir: string, candidatePath: string): boolean {
-  const rel = relative(parentDir, candidatePath)
-  if (rel === "") return true
-  return !rel.startsWith("..") && !isAbsolute(rel)
-}
-
-function sameResolvedPath(a: string, b: string): boolean {
-  const resolvedA = resolve(a)
-  const resolvedB = resolve(b)
-  if (resolvedA === resolvedB) return true
-  try {
-    return realpathSync(resolvedA) === realpathSync(resolvedB)
-  } catch {
-    return false
-  }
-}
-
 function isRegularFile(filePath: string): boolean {
   const st = lstatSync(filePath, { throwIfNoEntry: false })
   return st !== undefined && !st.isSymbolicLink() && st.isFile()
@@ -303,10 +299,10 @@ function isInsideSecretsDir(candidatePath: string, configDir: string): boolean {
   const resolvedCandidate = resolve(candidatePath)
   if (isInsideOrEqual(lexicalSecrets, resolvedCandidate)) return true
   try {
-    const realSecrets = existsSync(lexicalSecrets) ? realpathSync(lexicalSecrets) : lexicalSecrets
+    const realSecrets = existsSync(lexicalSecrets) ? realpathSync.native(lexicalSecrets) : lexicalSecrets
     if (isInsideOrEqual(realSecrets, resolvedCandidate)) return true
     if (existsSync(resolvedCandidate)) {
-      const realCandidate = realpathSync(resolvedCandidate)
+      const realCandidate = realpathSync.native(resolvedCandidate)
       if (isInsideOrEqual(lexicalSecrets, realCandidate) || isInsideOrEqual(realSecrets, realCandidate)) {
         return true
       }
@@ -385,9 +381,27 @@ function isStockLauncherPath(
   if (relPath === undefined || relPath.trim() === "") return false
   const normalizedRel = relPath.replaceAll("\\", "/").replace(/^\/+/, "")
   const normalized = filePath.replaceAll("\\", "/")
-  if (normalized.endsWith(`/${normalizedRel}`)) return true
+  if (process.platform === "win32" ? normalized.toLowerCase().endsWith(`/${normalizedRel.toLowerCase()}`) : normalized.endsWith(`/${normalizedRel}`)) return true
   const checkoutLauncher = resolve(checkoutDir, ...normalizedRel.split("/"))
-  return sameResolvedPath(filePath, checkoutLauncher)
+  return sameHostPath(filePath, checkoutLauncher)
+}
+
+function isXdgStrippingShimText(
+  text: string,
+  checkoutDir: string,
+  stockLauncher?: SiteStockLauncher,
+): boolean {
+  const relPath = stockLauncher?.scriptRelPath?.replaceAll("\\", "/").replace(/^\/+/, "")
+  const matchesStockLauncher =
+    stockLauncher?.isKnown(text, checkoutDir) === true ||
+    stockLauncher?.matchesScriptContent?.(text, checkoutDir) === true ||
+    (relPath !== undefined && relPath.length > 0 && text.replaceAll("\\", "/").includes(relPath))
+  return (
+    matchesStockLauncher ||
+    text.includes("opencode-cli-shim") ||
+    text.includes("stockEnvironment") ||
+    text.includes(SHIM_MARKER_SUFFIX)
+  )
 }
 
 function inspectNativeBinaryCandidate(
@@ -406,11 +420,16 @@ function inspectNativeBinaryCandidate(
     return { ok: false, isShim: false, reason: `OpenCode binary not found at ${trimmed}.` }
   }
 
-  if (/\.(?:cmd|ps1)$/i.test(trimmed)) {
+  if (/\.(?:cmd|bat|ps1)$/i.test(trimmed)) {
+    const st = statSync(trimmed, { throwIfNoEntry: false })
+    const text = st !== undefined && st.isFile() ? readSmallTextFileForBinaryCheck(trimmed, st.size) : null
+    const knownShim = text !== null && isXdgStrippingShimText(text, checkoutDir, stockLauncher)
     return {
       ok: false,
-      isShim: true,
-      reason: `Refusing script wrapper ${trimmed} (.cmd/.ps1); a real native opencode binary is required (not the XDG-stripping shim).`,
+      isShim: knownShim,
+      reason: knownShim
+        ? `Refusing XDG-stripping launcher or CLI shim at ${trimmed}; a real native opencode binary is required (not the XDG-stripping shim).`
+        : `Refusing script wrapper ${trimmed} (.cmd/.bat/.ps1); a real native opencode executable is required.`,
     }
   }
 
@@ -424,13 +443,13 @@ function inspectNativeBinaryCandidate(
     }
     let realTarget: string | undefined
     try {
-      realTarget = realpathSync(trimmed)
+      realTarget = realpathSync.native(trimmed)
     } catch {
       realTarget = undefined
     }
     for (const target of [resolvedLink, realTarget]) {
       if (target === undefined) continue
-      if (/\.(?:cmd|ps1)$/i.test(target) || isStockLauncherPath(target, checkoutDir, stockLauncher)) {
+      if (/\.(?:cmd|bat|ps1)$/i.test(target) || isStockLauncherPath(target, checkoutDir, stockLauncher)) {
         return {
           ok: false,
           isShim: true,
@@ -455,23 +474,11 @@ function inspectNativeBinaryCandidate(
 
   if (st.size < MAX_SHIM_INSPECT_BYTES) {
     const text = readSmallTextFileForBinaryCheck(trimmed, st.size)
-    if (text !== null) {
-      const relPath = stockLauncher?.scriptRelPath?.replaceAll("\\", "/").replace(/^\/+/, "")
-      const matchesStockLauncher =
-        stockLauncher?.isKnown(text, checkoutDir) === true ||
-        stockLauncher?.matchesScriptContent?.(text, checkoutDir) === true ||
-        (relPath !== undefined && relPath.length > 0 && text.replaceAll("\\", "/").includes(relPath))
-      if (
-        matchesStockLauncher ||
-        text.includes("opencode-cli-shim") ||
-        text.includes("stockEnvironment") ||
-        text.includes(SHIM_MARKER_SUFFIX)
-      ) {
-        return {
-          ok: false,
-          isShim: true,
-          reason: `Refusing XDG-stripping launcher or CLI shim at ${trimmed}; a real native opencode binary is required (not the XDG-stripping shim).`,
-        }
+    if (text !== null && isXdgStrippingShimText(text, checkoutDir, stockLauncher)) {
+      return {
+        ok: false,
+        isShim: true,
+        reason: `Refusing XDG-stripping launcher or CLI shim at ${trimmed}; a real native opencode binary is required (not the XDG-stripping shim).`,
       }
     }
   }
@@ -523,10 +530,52 @@ export function resolveNativeOpencodeBinary(
     return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
   }
 
+  // Honor explicit V2_TEST_APP_PATH on every platform, failing closed if it does not resolve to a valid native binary
+  // (matching resolveStockCli instead of silently falling through to default app locations or PATH).
+  const testApp = readEnvVar(env, "V2_TEST_APP_PATH", platform)
+  if (testApp !== undefined) {
+    if (platform === "win32") {
+      const testAppStat = statSync(testApp, { throwIfNoEntry: false })
+      const target =
+        testAppStat?.isDirectory() === true
+          ? /^[A-Za-z]:[\\/]/.test(testApp) || testApp.startsWith("\\\\")
+            ? win32.join(testApp, "opencode-cli.exe")
+            : join(testApp, "opencode-cli.exe")
+          : testApp
+      const verdict = inspectNativeBinaryCandidate(target, resolvedCheckout, platform, stockLauncher)
+      return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
+    }
+    const candidates =
+      platform === "darwin"
+        ? [
+            join(testApp, "Contents", "MacOS", "opencode-cli"),
+            join(testApp, "Contents", "Resources", "opencode-cli"),
+            join(testApp, "opencode-cli"),
+            testApp,
+          ]
+        : [
+            join(testApp, "opencode-cli"),
+            join(testApp, "Contents", "Resources", "opencode-cli"),
+            testApp,
+          ]
+    let shimReason: string | undefined
+    for (const candidate of candidates) {
+      const verdict = inspectNativeBinaryCandidate(candidate, resolvedCheckout, platform, stockLauncher)
+      if (verdict.ok) return { ok: true, path: verdict.path }
+      if (verdict.isShim && shimReason === undefined) shimReason = verdict.reason
+    }
+    return {
+      ok: false,
+      reason:
+        shimReason ??
+        `Explicit V2_TEST_APP_PATH (${testApp}) does not contain a valid native OpenCode binary.`,
+    }
+  }
+
   const rejectedShims: string[] = []
   const seenCandidates = new Set<string>()
   const tryCandidate = (candidate: string): NativeBinaryResolution | null => {
-    const key = resolve(candidate)
+    const key = hostPathKey(candidate, platform)
     if (seenCandidates.has(key)) return null
     seenCandidates.add(key)
     const verdict = inspectNativeBinaryCandidate(candidate, resolvedCheckout, platform, stockLauncher)
@@ -537,23 +586,17 @@ export function resolveNativeOpencodeBinary(
 
   // On macOS, check the stock Desktop app's native CLI binary FIRST before detectHost()/PATH.
   if (platform === "darwin") {
-    const appRoot = readEnvVar(env, "V2_TEST_APP_PATH", platform) ?? MACOS_STOCK_APP
     for (const relBinary of [
       join("Contents", "MacOS", "opencode-cli"),
       join("Contents", "Resources", "opencode-cli"),
     ]) {
-      const found = tryCandidate(join(appRoot, relBinary))
+      const found = tryCandidate(join(MACOS_STOCK_APP, relBinary))
       if (found !== null) return found
     }
   }
 
-  // On Windows, honor V2_TEST_APP_PATH first (failing closed when missing), then check the Desktop app's bundled CLI before detectHost()/PATH.
+  // On Windows, check the Desktop app's bundled CLI before detectHost()/PATH.
   if (platform === "win32") {
-    const testApp = readEnvVar(env, "V2_TEST_APP_PATH", platform)
-    if (testApp !== undefined) {
-      const verdict = inspectNativeBinaryCandidate(testApp, resolvedCheckout, platform, stockLauncher)
-      return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
-    }
     const localAppData = readEnvVar(env, "LOCALAPPDATA", platform)
     if (localAppData !== undefined && win32.isAbsolute(localAppData)) {
       const found = tryCandidate(win32.join(localAppData, "Programs", "@opencode-aidesktop", "opencode-cli.exe"))
@@ -572,12 +615,12 @@ export function resolveNativeOpencodeBinary(
     // Continue to PATH scan below.
   }
 
-  // Walk PATH entries so a real native binary later on PATH can still be found if a shim shadows it.
+  // Walk PATH entries for native executables only (do not list .cmd wrappers on Windows only to reject them).
   const pathOps = platform === "win32" ? win32 : posix
   const pathValue = readEnvVar(env, "PATH", platform)
   const names =
     platform === "win32"
-      ? ["opencode-cli.exe", "opencode.exe", "opencode-cli.cmd", "opencode.cmd"]
+      ? ["opencode-cli.exe", "opencode.exe"]
       : ["opencode-cli", "opencode"]
   if (pathValue !== undefined) {
     const dirs = pathValue
@@ -792,9 +835,13 @@ export function sanitizeConfigForIsolatedCheck(
 ): unknown {
   const { configDir, sandboxRoot, dummySecretPath } = options
   const resolvedSandbox = resolve(sandboxRoot)
+  const fileRefDummySecretPath =
+    process.platform === "win32" || /^[A-Za-z]:\\/.test(dummySecretPath) || dummySecretPath.startsWith("\\\\")
+      ? dummySecretPath.replaceAll("\\", "/")
+      : dummySecretPath
 
   const rewriteString = (text: string, key?: string): string => {
-    let rewritten = text.replace(/\{file:[^}]*\}/g, `{file:${dummySecretPath}}`)
+    let rewritten = text.replace(/\{file:[^}]*\}/g, `{file:${fileRefDummySecretPath}}`)
     if (key !== undefined && SECRET_OPTION_KEYS.has(key)) {
       if (!isAbsolute(rewritten) || !isInsideOrEqual(resolvedSandbox, resolve(rewritten))) {
         return dummySecretPath
@@ -844,34 +891,34 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
-/** Direct `mcp` entries switch off with `enabled: false`; entries under `mcp.servers` with `disabled: true`. */
+/** Direct `mcp` entries switch off with `enabled: false` (omitting `disabled`); entries under `mcp.servers` with `disabled: true` (omitting `enabled`). */
 function disableMcpServers(mcp: unknown): unknown {
   if (!isJsonObject(mcp)) return mcp
   const isMcpServerDef = (value: unknown): boolean =>
     isJsonObject(value) && (value.type === "local" || value.type === "remote")
-  const withFlag = (servers: Record<string, unknown>, flag: Record<string, boolean>, preserveTimeout = false) =>
+  const withFlag = (
+    servers: Record<string, unknown>,
+    flag: Record<string, boolean>,
+    omitKey: "disabled" | "enabled",
+    preserveTimeout = false,
+  ) =>
     Object.fromEntries(
-      Object.entries(servers).map(([id, server]) => [
-        id,
-        preserveTimeout && id === "timeout" && !isMcpServerDef(server)
-          ? server
-          : isJsonObject(server)
-            ? { ...server, ...flag }
-            : server,
-      ]),
+      Object.entries(servers).map(([id, server]) => {
+        if (preserveTimeout && id === "timeout" && !isMcpServerDef(server)) return [id, server]
+        if (!isJsonObject(server)) return [id, server]
+        const { [omitKey]: _omitted, ...rest } = server
+        return [id, { ...rest, ...flag }]
+      }),
     )
   const { servers, ...direct } = mcp
   return {
-    ...withFlag(direct, { enabled: false }, true),
-    ...(servers === undefined ? {} : { servers: isJsonObject(servers) ? withFlag(servers, { disabled: true }) : servers }),
+    ...withFlag(direct, { enabled: false }, "disabled", true),
+    ...(servers === undefined ? {} : { servers: isJsonObject(servers) ? withFlag(servers, { disabled: true }, "enabled") : servers }),
   }
 }
 
 const MODEL_CHECK_ALLOWED_ENV = new Set([
   "PATH",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
   "LANG",
   "LC_ALL",
   "LC_CTYPE",
@@ -885,8 +932,6 @@ const MODEL_CHECK_ALLOWED_ENV = new Set([
   "COMSPEC",
   "WINDIR",
   "PATHEXT",
-  "APPDATA",
-  "LOCALAPPDATA",
   "PROGRAMFILES",
   "PROGRAMFILES(X86)",
   "COMMONPROGRAMFILES",
@@ -897,32 +942,64 @@ const MODEL_CHECK_ALLOWED_ENV = new Set([
 
 /**
  * A complete disposable OpenCode runtime under `sandboxRoot`, in the layout the plugins' runtime-path checks
- * requires, with its own home directory and only safe OS runtime variables inherited (no provider credentials,
- * tokens, or OpenCode or provider session variables).
+ * require, with its own home and temp directories (and isolated Windows AppData/LocalAppData, setting empty
+ * HOMEDRIVE/HOMEPATH on Windows so libuv does not restore host profile paths) and only safe OS runtime variables
+ * inherited (no provider credentials, tokens, or session variables).
  */
-function modelCheckEnvironment(baseEnv: NodeJS.ProcessEnv, sandboxRoot: string): NodeJS.ProcessEnv {
+export function modelCheckEnvironment(
+  baseEnv: NodeJS.ProcessEnv,
+  sandboxRoot: string,
+  options: { readonly platform?: NodeJS.Platform; readonly tempDir?: string } = {},
+): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform
   const inherited = Object.fromEntries(
     Object.entries(baseEnv).filter(([key]) => MODEL_CHECK_ALLOWED_ENV.has(key.toUpperCase())),
   )
   const home = join(sandboxRoot, "home")
-  return {
+  const temp = options.tempDir ?? join(sandboxRoot, "tmp")
+  const env: NodeJS.ProcessEnv = {
     ...isolatedEnvironment(inherited, sandboxRoot),
     HOME: home,
     USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
+    TEMP: temp,
+    TMP: temp,
+    TMPDIR: temp,
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
   }
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase()
+    if (upper === "HOMEDRIVE" || upper === "HOMEPATH") delete env[key]
+  }
+  if (platform === "win32") {
+    // Empty rather than omitted: on Windows, libuv restores omitted HOMEDRIVE/HOMEPATH from the parent process.
+    env.HOMEDRIVE = ""
+    env.HOMEPATH = ""
+  }
+  return env
 }
 
 /** Links what the site's plugins read from the home directory while loading. */
-function linkHomePrerequisites(liveHome: string, sandboxHome: string, links: NonNullable<SyncSite["sandboxHomeLinks"]>): void {
+export function linkHomePrerequisites(
+  liveHome: string,
+  sandboxHome: string,
+  links: NonNullable<SyncSite["sandboxHomeLinks"]>,
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly symlink?: typeof symlinkSync
+  } = {},
+): void {
+  const platform = options.platform ?? process.platform
+  const createLink = options.symlink ?? symlinkSync
   for (const { segments, type } of links) {
-    const source = join(liveHome, ...segments)
-    // File links need extra rights on Windows.
-    if (!existsSync(source) || (type === "file" && process.platform === "win32")) continue
+    const source = resolve(join(liveHome, ...segments))
+    // File symlinks need extra rights on Windows; directory junctions work for standard users.
+    if (!existsSync(source) || (type === "file" && platform === "win32")) continue
     const target = join(sandboxHome, ...segments)
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-    symlinkSync(source, target, type === "directory" ? "junction" : type)
+    createLink(source, target, type === "directory" ? (platform === "win32" ? "junction" : "dir") : "file")
   }
 }
 
@@ -948,13 +1025,40 @@ function buildServiceEnv(baseEnv: NodeJS.ProcessEnv, xdg: {
   return env
 }
 
+function canonicalizePluginEntrypoint(raw: string, platform: NodeJS.Platform = process.platform): string {
+  const stripped =
+    raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')
+      ? raw.slice(1, -1).replace(/\\(["\\])/g, "$1")
+      : raw
+  let fsPath = stripped
+  let isWindowsPath = platform === "win32"
+  if (stripped.startsWith("file:")) {
+    const isWinUrl = /^file:\/\/\/[A-Za-z]:/i.test(stripped)
+    if (isWinUrl) isWindowsPath = true
+    try {
+      fsPath = fileURLToPath(stripped, { windows: isWindowsPath })
+    } catch {
+      fsPath = stripped
+    }
+  } else if (/^[A-Za-z]:[\\/]/.test(stripped) || stripped.startsWith("\\\\")) {
+    isWindowsPath = true
+  }
+  let normalized = fsPath.replaceAll("\\", "/").replace(/\/+$/, "")
+  if (isWindowsPath ? /\/index\.ts$/i.test(normalized) : normalized.endsWith("/index.ts")) {
+    normalized = normalized.slice(0, -"/index.ts".length).replace(/\/+$/, "")
+  }
+  return isWindowsPath ? normalized.toLowerCase() : normalized
+}
+
 /** What `opencode models --standalone --print-logs` shows went wrong; OpenCode itself exits 0 when a plugin fails. */
-function inspectModelCheckOutput(
+export function inspectModelCheckOutput(
   config: unknown,
   stdout: string,
   stderr: string,
   site: SyncSite,
+  options: { readonly checkoutDir?: string; readonly platform?: NodeJS.Platform } = {},
 ): { readonly problems: readonly string[]; readonly pluginCount: number; readonly modelCount: number } {
+  const platform = options.platform ?? process.platform
   const problems: string[] = []
   const lines = stderr.split(/\r?\n/)
   const failures = new Set<string>()
@@ -967,14 +1071,22 @@ function inspectModelCheckOutput(
   problems.push(...failures)
 
   const plugins = configuredPlugins(config)
-  const started = lines.filter((line) => line.includes('"loading plugin"'))
+  const startedEntrypoints = new Set<string>()
+  for (const line of lines) {
+    if (!line.includes('"loading plugin"')) continue
+    const match = /(?:^|\s)entrypoint=("(?:[^"\\]|\\.)*"|\S+)/.exec(line)
+    if (match?.[1] !== undefined) {
+      startedEntrypoints.add(canonicalizePluginEntrypoint(match[1], platform))
+    }
+  }
   for (const { spec } of plugins) {
     if (!spec.startsWith("file:")) continue
-    if (!started.some((line) => line.includes(`entrypoint=${spec}/`))) problems.push(`plugin ${spec} was not loaded`)
+    const expected = canonicalizePluginEntrypoint(spec, platform)
+    if (!startedEntrypoints.has(expected)) problems.push(`plugin ${spec} was not loaded`)
   }
 
   const models = stdout.split(/\r?\n/).filter((line) => /^[^\s/]+\/\S+$/.test(line))
-  const expected = expectedModels(plugins, site)
+  const expected = expectedModels(plugins, site, options.checkoutDir)
   for (const id of expected.providers) {
     if (!models.some((model) => model.startsWith(`${id}/`))) problems.push(`provider ${id} has no models`)
   }
@@ -983,15 +1095,20 @@ function inspectModelCheckOutput(
   return { problems, pluginCount: plugins.length, modelCount: models.length }
 }
 
-function expectedModels(plugins: ReturnType<typeof configuredPlugins>, site: SyncSite): {
+function expectedModels(
+  plugins: ReturnType<typeof configuredPlugins>,
+  site: SyncSite,
+  checkoutDir?: string,
+): {
   readonly providers: readonly string[]
   readonly models: readonly string[]
 } {
   if (site.accounts?.expectedModels === undefined) return { providers: [], models: [] }
-  const pluginPaths = extendPluginPaths(site.pluginPaths)
+  const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+  const basePluginPaths = extendPluginPaths(site.pluginPaths)
   const options = new Map<string, unknown>()
   for (const plugin of plugins) {
-    const id = parsePluginLocation(plugin.spec, pluginPaths)?.pluginId
+    const id = parseSitePluginLocation(plugin.spec, splitPluginPaths, basePluginPaths)?.pluginId
     if (id !== undefined && !options.has(id)) options.set(id, plugin.options)
   }
   return site.accounts.expectedModels(options)
@@ -1021,20 +1138,27 @@ export function verifyIsolatedModelLoad(options: {
   }
 
   // Account routing accepts a disposable runtime only under `<tmpdir>/opencode/`, by its real path.
+  // Place `sandboxRoot` inside `<sandboxTmp>/opencode/` so redirecting TEMP/TMP/TMPDIR to `sandboxTmp`
+  // isolates temp files away from the host profile while keeping the runtime under the child's `<tmpdir>/opencode/`.
   const sandboxParent = join(realpathSync(tmpdir()), "opencode")
   mkdirSync(sandboxParent, { recursive: true, mode: 0o700 })
-  const sandboxRoot = mkdtempSync(join(sandboxParent, "oc-sync-model-check-"))
+  const sandboxOuter = mkdtempSync(join(sandboxParent, "oc-sync-model-check-"))
   if (process.platform !== "win32") {
-    chmodSync(sandboxRoot, 0o700)
+    chmodSync(sandboxOuter, 0o700)
   }
+  const sandboxTmp = join(sandboxOuter, "tmp")
+  const sandboxRoot = join(sandboxTmp, "opencode", "runtime")
   const scratchConfigDir = join(sandboxRoot, "config", "opencode")
   const sandboxHome = join(sandboxRoot, "home")
   const dummySecretPath = join(sandboxRoot, "dummy-secret")
 
   try {
     for (const directory of [
+      sandboxTmp,
       scratchConfigDir,
       sandboxHome,
+      join(sandboxHome, "AppData", "Roaming"),
+      join(sandboxHome, "AppData", "Local"),
       ...["data", "state", "cache"].map((name) => join(sandboxRoot, name, "opencode")),
     ]) {
       mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -1074,7 +1198,7 @@ export function verifyIsolatedModelLoad(options: {
     // Plugin failures are only logged, and only a private server's log reaches stderr.
     const result = spawnSync(resolvedBin.path, ["models", "--standalone", "--print-logs", "--log-level", "info"], {
       cwd: sandboxRoot,
-      env: modelCheckEnvironment(process.env, sandboxRoot),
+      env: modelCheckEnvironment(process.env, sandboxRoot, { tempDir: sandboxTmp }),
       encoding: "utf8",
       timeout: MODEL_CHECK_TIMEOUT_MS,
       maxBuffer: MODEL_CHECK_MAX_OUTPUT_BYTES,
@@ -1095,7 +1219,9 @@ export function verifyIsolatedModelLoad(options: {
         detail: `Staged config failed non-secret \`opencode models\` check (${summary})`,
       }
     }
-    const inspected = inspectModelCheckOutput(parsed, result.stdout, result.stderr, options.site)
+    const inspected = inspectModelCheckOutput(parsed, result.stdout, result.stderr, options.site, {
+      checkoutDir: options.checkoutDir,
+    })
     if (inspected.problems.length > 0) {
       return {
         ok: false,
@@ -1115,7 +1241,7 @@ export function verifyIsolatedModelLoad(options: {
       detail: capRedactedSingleLine(`Isolated model load check failed: ${messageOf(error)}`),
     }
   } finally {
-    rmSync(sandboxRoot, { recursive: true, force: true })
+    rmSync(sandboxOuter, { recursive: true, force: true })
   }
 }
 
@@ -1204,7 +1330,7 @@ function checkDiscoveryConfigGuard(checkoutDir: string): string | null {
   return null
 }
 
-function validateStagedConfigText(stagedText: string, mcpDeniedAgents: readonly string[]): readonly string[] {
+export function validateStagedConfigText(stagedText: string, mcpDeniedAgents: readonly string[]): readonly string[] {
   const problems: string[] = []
   let parsed: unknown
   try {
@@ -1222,28 +1348,34 @@ function validateStagedConfigText(stagedText: string, mcpDeniedAgents: readonly 
     problems.push(`Staged opencode.jsonc $schema must equal ${EXPECTED_SCHEMA_URL}.`)
   }
 
-  const experimental = root.experimental
-  const policies =
-    typeof experimental === "object" && experimental !== null && !Array.isArray(experimental)
-      ? (experimental as Record<string, unknown>).policies
-      : undefined
-  if (!Array.isArray(policies) || policies.length === 0 || !isDeepStrictEqual(policies[0], EXPECTED_FIRST_POLICY)) {
+  const policies = readPolicies(root)
+  if (policies.length === 0 || !isDeepStrictEqual(policies[0], EXPECTED_FIRST_POLICY)) {
     problems.push(
       `Staged opencode.jsonc experimental.policies[0] must be ${JSON.stringify(EXPECTED_FIRST_POLICY)}.`,
     )
   }
 
-  const agents = isJsonObject(root.agent) ? root.agent : {}
+  const isMcpServerDef = (value: unknown): boolean =>
+    isJsonObject(value) && (value.type === "local" || value.type === "remote")
+  const agents = readAgents(root)
   const { servers, ...direct } = isJsonObject(root.mcp) ? root.mcp : {}
-  const mcpIds = [...(isJsonObject(servers) ? Object.keys(servers) : []), ...Object.keys(direct)]
+  const mcpIds = [
+    ...(isJsonObject(servers) ? Object.keys(servers) : []),
+    ...Object.entries(direct)
+      .filter(([id, val]) => !(id === "timeout" && !isMcpServerDef(val)))
+      .map(([id]) => id),
+  ]
   for (const name of mcpDeniedAgents) {
-    const agent = isJsonObject(agents[name]) ? agents[name] : {}
-    if (agent.disable === true) continue
-    const permission = isJsonObject(agent.permission) ? agent.permission : {}
+    const agent = Object.hasOwn(agents, name) ? agents[name] : {}
+    if (isAgentDisabled(agent)) continue
+    const { rules, invalid } = readPermissionRules(agent, `agent.${name}`)
+    for (const entry of invalid) {
+      problems.push(`Staged opencode.jsonc agent.${name}: ${entry.detail}.`)
+    }
     for (const id of mcpIds) {
       const denyKey = `${id}_*`
-      if (permission[denyKey] !== "deny") {
-        problems.push(`Staged opencode.jsonc is missing agent.${name}.permission["${denyKey}"] = "deny".`)
+      if (!isActionPatternDenied(rules, denyKey)) {
+        problems.push(`Staged opencode.jsonc does not effectively deny agent.${name} permission "${denyKey}".`)
       }
     }
   }
@@ -1256,6 +1388,7 @@ function servicePackConfigChanged(
   compiled: CompiledMachine,
   previousState: SyncState | null,
   site: SyncSite,
+  checkoutDir?: string,
 ): boolean {
   const activeServicePacks = compiled.activePacks.filter((id) => compiled.restartClasses[id] === "service")
   if (activeServicePacks.length === 0) return false
@@ -1278,11 +1411,12 @@ function servicePackConfigChanged(
   for (const id of activeServicePacks) servicePluginNames.add(id)
   for (const id of site.accounts?.servicePlugins ?? []) servicePluginNames.add(id)
 
-  const pluginPaths = extendPluginPaths(site.pluginPaths)
+  const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+  const basePluginPaths = extendPluginPaths(site.pluginPaths)
   const extractServiceEntries = (plugins: readonly { readonly spec: string; readonly options: unknown }[]) =>
     plugins
       .filter(({ spec: url }) => {
-        const parsed = parsePluginLocation(url, pluginPaths)
+        const parsed = parseSitePluginLocation(url, splitPluginPaths, basePluginPaths)
         if (parsed !== null && servicePluginNames.has(parsed.pluginId)) return true
         for (const name of servicePluginNames) {
           if (url.endsWith(`/plugins/v2/${name}`) || url.endsWith(`/${name}`)) return true
@@ -1298,6 +1432,7 @@ function legacyPluginUrlsMigrated(
   previousConfigText: string | null,
   compiled: CompiledMachine,
   pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
 ): boolean {
   if (previousConfigText === null) return false
   let previousParsed: unknown
@@ -1309,9 +1444,13 @@ function legacyPluginUrlsMigrated(
   if (typeof previousParsed !== "object" || previousParsed === null || Array.isArray(previousParsed)) {
     return false
   }
-  const prevHasLegacy = configuredPlugins(previousParsed).some(({ spec }) => isLegacyPluginUrl(spec, pluginPaths))
+  const prevHasLegacy = configuredPlugins(previousParsed).some(
+    ({ spec }) => parseSitePluginLocation(spec, pluginPaths, fallbackPluginPaths)?.layout === "legacy",
+  )
   if (!prevHasLegacy) return false
-  return configuredPlugins(compiled.config).some(({ spec }) => parsePluginLocation(spec, pluginPaths)?.layout === "workspace")
+  return configuredPlugins(compiled.config).some(
+    ({ spec }) => parseSitePluginLocation(spec, pluginPaths, fallbackPluginPaths)?.layout === "workspace",
+  )
 }
 
 function buildRestartCommand(level: "service" | "desktop" | "service+desktop"): string {
@@ -1344,24 +1483,57 @@ function mergeRestartReasons(
   return unique.join("; ")
 }
 
-function artifactKey(artifact: ManagedArtifact): string {
-  return `${artifact.kind}\0${resolve(artifact.path)}`
+export function formatLegacyMigrationRollbackCommand(options: {
+  readonly platform: NodeJS.Platform
+  readonly checkoutDir: string
+  readonly liveConfigPath: string
+  readonly priorCommit: string | null
+  readonly patchApplyScript?: string
+  readonly configRollbackCommand?: string
+}): string {
+  const { platform, checkoutDir, liveConfigPath, priorCommit, patchApplyScript, configRollbackCommand } = options
+  if (platform === "win32") {
+    const q = quotePowerShellLiteral
+    const steps: string[] = [
+      priorCommit !== null
+        ? `git -C ${q(checkoutDir)} checkout ${q(priorCommit)}`
+        : `git -C ${q(checkoutDir)} checkout <pre-workspace-commit>`,
+      `npm --prefix ${q(checkoutDir)} ci --ignore-scripts`,
+      ...(patchApplyScript !== undefined ? [`npm --prefix ${q(checkoutDir)} run ${patchApplyScript}`] : []),
+      configRollbackCommand ?? `Copy-Item -LiteralPath <backup-path> -Destination ${q(liveConfigPath)} -Force`,
+      "opencode service restart",
+    ]
+    return steps.join("; ")
+  }
+  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+  const commitStep =
+    priorCommit !== null
+      ? `git -C ${q(checkoutDir)} checkout ${q(priorCommit)}`
+      : `git -C ${q(checkoutDir)} checkout <pre-workspace-commit>`
+  const patchStep = patchApplyScript === undefined ? "" : `npm --prefix ${q(checkoutDir)} run ${patchApplyScript} && `
+  const configStep = configRollbackCommand ?? `restore ${q(liveConfigPath)}`
+  return `${commitStep} && npm --prefix ${q(checkoutDir)} ci --ignore-scripts && ${patchStep}${configStep} && opencode service restart`
+}
+
+function artifactKey(artifact: ManagedArtifact, platform: NodeJS.Platform = process.platform): string {
+  return `${artifact.kind}\0${hostPathKey(artifact.path, platform)}`
 }
 
 function mergeManagedArtifacts(
   previous: readonly ManagedArtifact[],
   current: readonly ManagedArtifact[],
   retiredKeys: ReadonlySet<string>,
+  platform: NodeJS.Platform = process.platform,
 ): ManagedArtifact[] {
   const merged = new Map<string, ManagedArtifact>()
   for (const item of previous) {
-    const key = artifactKey(item)
+    const key = artifactKey(item, platform)
     if (!retiredKeys.has(key)) {
       merged.set(key, item)
     }
   }
   for (const item of current) {
-    merged.set(artifactKey(item), item)
+    merged.set(artifactKey(item, platform), item)
   }
   return [...merged.values()]
 }
@@ -1384,8 +1556,12 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   const allowCrossHost = options.allowCrossHost === true
   const checkoutDir = resolve(options.checkoutDir)
   const toolkitDir = resolve(resolveToolkitDir(site, checkoutDir))
+  const hasSplitToolkit = !sameHostPath(toolkitDir, checkoutDir)
+  const splitPluginPaths = resolveSitePluginPaths(site, checkoutDir)
+  const basePluginPaths = extendPluginPaths(site.pluginPaths)
   const configDir = resolve(options.configDir)
   const hostHomeDir = resolve(options.hostHomeDir ?? homedir())
+  const hostEnv = options.env ?? process.env
 
   const runGit = options.deps?.runGit ?? defaultRunGit
   const runReexec = options.deps?.reexecUpdatedCli ?? defaultReexecUpdatedCli
@@ -1425,6 +1601,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   }
   const getNativeOpencodeBinResolution = (): NativeBinaryResolution =>
     resolveNativeOpencodeBinary(checkoutDir, {
+      env: hostEnv,
       ...(options.deps?.detectHost !== undefined ? { detectHost: options.deps.detectHost } : {}),
       ...(site.stockLauncher !== undefined ? { stockLauncher: site.stockLauncher } : {}),
     })
@@ -1702,18 +1879,18 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         `manifest arch ${JSON.stringify(manifest.arch)} does not match host arch ${JSON.stringify(process.arch)}`,
       )
     }
-    if (resolve(manifest.homeDir) !== hostHomeDir) {
+    if (!sameHostPath(manifest.homeDir, hostHomeDir)) {
       hostMismatches.push(
         `manifest homeDir (${manifest.homeDir}) does not match host homeDir (${hostHomeDir})`,
       )
     }
-    if (!sameResolvedPath(manifest.checkoutDir, checkoutDir)) {
+    if (!sameHostPath(manifest.checkoutDir, checkoutDir)) {
       hostMismatches.push(
         `manifest checkoutDir (${manifest.checkoutDir}) does not match active checkoutDir (${checkoutDir})`,
       )
     }
     const manifestXdg = machinePaths(manifest)
-    if (!sameResolvedPath(manifestXdg.config, configDir)) {
+    if (!sameHostPath(manifestXdg.config, configDir)) {
       hostMismatches.push(
         `manifest configDir (${manifestXdg.config}) derived from homeDir/xdg does not match target configDir (${configDir})`,
       )
@@ -1786,13 +1963,14 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     return failResult(EXIT_ERROR, previousState)
   }
 
-  if (compiled.activePacks.includes("mcp-playwright-firefox")) {
-    const envLocalPath = join(checkoutDir, ".env.local")
-    if (!isRegularFile(envLocalPath)) {
-      const msg = `Pack mcp-playwright-firefox requires ${envLocalPath}, which does not exist.`
+  for (const requiredFile of compiled.requiredCheckoutFiles) {
+    if (!isRegularFile(requiredFile.path)) {
+      const packList = requiredFile.packs.join(", ")
+      const msg = `Pack ${packList} requires ${requiredFile.path}, which does not exist.`
       steps.push({ name: "compile-config", status: "failed", detail: msg })
       errors.push(msg)
-      guidance.push(`Create ${envLocalPath} or disable packs.mcp-playwright-firefox in ${manifestFile}.`)
+      const disableHints = requiredFile.packs.map((packId) => `packs.${packId}`).join(" or ")
+      guidance.push(`Create ${requiredFile.path} or disable ${disableHints} in ${manifestFile}.`)
       return failResult(EXIT_ERROR, previousState)
     }
   }
@@ -1885,9 +2063,9 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   // so newly installed/updated files are never orphaned without a receipt in sync-state.json.
   const failWithPartialState = (exitCode: 1 | 2): ApplyResult => {
     const partialServicePackChanged =
-      configWritten && servicePackConfigChanged(previousConfigText, compiled, previousState, site)
+      configWritten && servicePackConfigChanged(previousConfigText, compiled, previousState, site, checkoutDir)
     const partialLegacyLayoutMigrated =
-      configWritten && legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+      configWritten && legacyPluginUrlsMigrated(previousConfigText, compiled, splitPluginPaths, basePluginPaths)
     const anyMutation =
       mutatedArtifacts ||
       retiredArtifactKeys.size > 0 ||
@@ -1903,6 +2081,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       previousState?.managedArtifacts ?? [],
       managedArtifacts,
       retiredArtifactKeys,
+      manifest.platform,
     )
     const partialHashes: SyncHashes = {
       lockfile: npmChanged ? currentLockfileHash : previousState?.hashes.lockfile ?? null,
@@ -2056,6 +2235,20 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   // 4b. Site patches
   if (!compiled.requiredPatches) {
     steps.push({ name: patches.id, status: "skipped", detail: `No active pack requires ${patches.label} patches.` })
+  } else if (site.patches === undefined && options.deps?.checkPatches === undefined) {
+    const msg = `Failed to check ${patches.label} patches: an active pack requires local patches, but this site defines none`
+    steps.push({ name: patches.id, status: "failed", detail: msg })
+    errors.push(msg)
+    return failWithPartialState(EXIT_ERROR)
+  } else if (dryRun && (!existsSync(nodeModulesPath) || npmChanged)) {
+    patchesChanged = true
+    steps.push({
+      name: patches.id,
+      status: "planned",
+      detail: !existsSync(nodeModulesPath)
+        ? `Would apply ${patches.label} patches after npm install (node_modules is not installed yet).`
+        : `Would re-apply ${patches.label} patches after planned npm install.`,
+    })
   } else {
     let checkRes: PatchCheckResult
     try {
@@ -2102,6 +2295,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   // 4c. Stage candidate opencode.jsonc (0o600) & run isolated non-secret model-load check
   //     BEFORE backups or mutating shims/skills/helpers/overrides/live config!
   const liveConfigPath = join(configDir, "opencode.jsonc")
+  const legacyJsonConfigPath = join(configDir, "opencode.json")
 
   if (!dryRun) {
     mkdirSync(configDir, { recursive: true })
@@ -2134,7 +2328,26 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
 
     if (!skipModelCheck) {
       const binResolution = getNativeOpencodeBinResolution()
-      if (options.deps?.verifyModelLoad !== undefined) {
+      if (options.deps?.verifyModelLoad === undefined && !binResolution.ok) {
+        const msg = `${binResolution.reason} Cannot run isolated \`opencode models\` validation. Install OpenCode or re-run with \`--skip-model-check\`.`
+        steps.push({ name: "model-load-check", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push("Install OpenCode CLI/Desktop or pass `--skip-model-check` to bypass live model validation.")
+        return failWithPartialState(EXIT_ERROR)
+      }
+      if (dryRun && (npmChanged || patchesChanged)) {
+        const pendingReasons = [
+          ...(npmChanged
+            ? [!existsSync(nodeModulesPath) ? "node_modules is not installed yet" : "npm install is planned"]
+            : []),
+          ...(patchesChanged ? [`${patches.label} patches are planned`] : []),
+        ]
+        steps.push({
+          name: "model-load-check",
+          status: "planned",
+          detail: `Deferred isolated \`opencode models\` load check during dry-run because ${pendingReasons.join(" and ")}; it will run automatically during \`oc-sync apply\` once dependencies and patches are ready.`,
+        })
+      } else if (options.deps?.verifyModelLoad !== undefined) {
         const modelCheck = await options.deps.verifyModelLoad({
           configPath: stagedConfigPath,
           configDir,
@@ -2147,13 +2360,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           return failWithPartialState(EXIT_ERROR)
         }
         steps.push({ name: "model-load-check", status: "ok", detail: capRedactedSingleLine(modelCheck.detail) })
-      } else if (!binResolution.ok) {
-        const msg = `${binResolution.reason} Cannot run isolated \`opencode models\` validation. Install OpenCode or re-run with \`--skip-model-check\`.`
-        steps.push({ name: "model-load-check", status: "failed", detail: msg })
-        errors.push(msg)
-        guidance.push("Install OpenCode CLI/Desktop or pass `--skip-model-check` to bypass live model validation.")
-        return failWithPartialState(EXIT_ERROR)
-      } else {
+      } else if (binResolution.ok) {
         const modelCheck = verifyIsolatedModelLoad({
           site,
           configPath: stagedConfigPath,
@@ -2179,13 +2386,25 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     // -------------------------------------------------------------------------
     // Step 5: Automatic private pre-cutover backups (safe symlink inspection)
     // -------------------------------------------------------------------------
-    previousConfigText = isRegularFile(liveConfigPath) ? readSafeTextFile(liveConfigPath, configDir) : null
+    const legacyJsonStat = lstatSync(legacyJsonConfigPath, { throwIfNoEntry: false })
+    previousConfigText = isRegularFile(liveConfigPath)
+      ? readSafeTextFile(liveConfigPath, configDir)
+      : isRegularFile(legacyJsonConfigPath)
+        ? readSafeTextFile(legacyJsonConfigPath, configDir)
+        : null
     const backupDir = join(configDir, "backups", "pre-cutover")
 
     const legacyMigrationWillOccur =
       previousConfigText !== null &&
       sha256Text(previousConfigText) !== compiledConfigHash &&
-      legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+      legacyPluginUrlsMigrated(previousConfigText, compiled, splitPluginPaths, basePluginPaths)
+
+    const liveConfigExistedBeforeApply = lstatSync(liveConfigPath, { throwIfNoEntry: false }) !== undefined
+    let legacyJsonPresent = false
+    let legacyJsonWasSymlink = false
+    let legacyJsonLinkTarget: string | null = null
+    let legacyJsonHash: string | null = null
+    let legacyJsonBackup: ApplyBackup | undefined
 
     const maybeBackup = (
       originalPath: string,
@@ -2215,7 +2434,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         if (!dryRun) {
           assertSafeBackupDir(backupDir, configDir)
         }
-        const record = createPrivateBackup(originalPath, backupDir, backupFilename, { configDir, dryRun })
+        const record = createPrivateBackup(originalPath, backupDir, backupFilename, {
+          configDir,
+          dryRun,
+          platform: manifest.platform,
+        })
         backups.push(record)
         return
       }
@@ -2238,7 +2461,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       if (!dryRun) {
         assertSafeBackupDir(backupDir, configDir)
       }
-      const record = createPrivateBackup(originalPath, backupDir, backupFilename, { configDir, dryRun })
+      const record = createPrivateBackup(originalPath, backupDir, backupFilename, {
+        configDir,
+        dryRun,
+        platform: manifest.platform,
+      })
       backups.push(record)
     }
 
@@ -2250,18 +2477,72 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         "opencode.jsonc",
         legacyMigrationWillOccur,
       )
+      if (legacyJsonStat !== undefined) {
+        if (legacyJsonStat.isSymbolicLink()) {
+          const rawTarget = readlinkSync(legacyJsonConfigPath)
+          const resolvedTarget = resolve(dirname(legacyJsonConfigPath), rawTarget)
+          if (isInsideSecretsDir(resolvedTarget, configDir)) {
+            throw new Error(
+              `Refusing to retire ${legacyJsonConfigPath}: symlink points inside secrets directory (${resolvedTarget}).`,
+            )
+          }
+          assertPathOutsideSecrets(legacyJsonConfigPath, configDir)
+          const targetStat = statSync(legacyJsonConfigPath, { throwIfNoEntry: false })
+          if (targetStat !== undefined && !targetStat.isFile()) {
+            throw new Error(
+              `Refusing to retire ${legacyJsonConfigPath}: symlink target ${resolvedTarget} is not a regular file.`,
+            )
+          }
+        } else if (!legacyJsonStat.isFile()) {
+          throw new Error(
+            `Refusing to retire ${legacyJsonConfigPath}: path exists and is not a regular file.`,
+          )
+        } else {
+          assertPathOutsideSecrets(legacyJsonConfigPath, configDir)
+        }
+        if (!dryRun) {
+          assertSafeBackupDir(backupDir, configDir)
+        }
+        legacyJsonWasSymlink = legacyJsonStat.isSymbolicLink()
+        if (legacyJsonWasSymlink) {
+          legacyJsonLinkTarget = readlinkSync(legacyJsonConfigPath)
+        } else {
+          legacyJsonHash = sha256SafeFile(legacyJsonConfigPath, configDir)
+        }
+        const rawLegacyJsonBackup = createPrivateBackup(legacyJsonConfigPath, backupDir, "opencode.json", {
+          configDir,
+          dryRun,
+          platform: manifest.platform,
+        })
+        const legacyJsonRollback = liveConfigExistedBeforeApply
+          ? rawLegacyJsonBackup.rollbackCommand
+          : manifest.platform === "win32"
+            ? `${rawLegacyJsonBackup.rollbackCommand}; if ($?) { Remove-Item -LiteralPath ${quotePowerShellLiteral(liveConfigPath)} -Force -ErrorAction SilentlyContinue }`
+            : `${rawLegacyJsonBackup.rollbackCommand} && rm -f '${liveConfigPath.replaceAll("'", "'\\''")}'`
+        legacyJsonBackup = { ...rawLegacyJsonBackup, rollbackCommand: legacyJsonRollback }
+        backups.push(legacyJsonBackup)
+        legacyJsonPresent = true
+        if (dryRun) {
+          guidance.push(
+            `Legacy ${legacyJsonConfigPath} will be backed up and retired in favor of ${liveConfigPath}. Rollback: ${legacyJsonBackup.rollbackCommand}`,
+          )
+        }
+      }
       if (legacyMigrationWillOccur) {
-        const configBackup = backups.find((b) => b.original === liveConfigPath)
+        const configBackup =
+          backups.find((b) => sameHostPath(b.original, liveConfigPath, manifest.platform)) ??
+          legacyJsonBackup
         const priorCommit = previousState?.appliedCommit ?? null
-        const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
-        const commitStep =
-          priorCommit !== null
-            ? `git -C ${q(checkoutDir)} checkout ${q(priorCommit)}`
-            : `git -C ${q(checkoutDir)} checkout <pre-workspace-commit>`
-        const patchStep = site.patches === undefined ? "" : `npm --prefix ${q(checkoutDir)} run ${site.patches.applyScript} && `
-        const configStep = configBackup !== undefined ? configBackup.rollbackCommand : `restore ${q(liveConfigPath)}`
+        const rollbackCmd = formatLegacyMigrationRollbackCommand({
+          platform: manifest.platform,
+          checkoutDir,
+          liveConfigPath,
+          priorCommit,
+          patchApplyScript: site.patches?.applyScript,
+          configRollbackCommand: configBackup?.rollbackCommand,
+        })
         guidance.push(
-          `Pre-cutover workspace migration backup ${dryRun ? "planned" : "created"}. Full rollback (checkout + plugin sources + config + restart): ${commitStep} && npm --prefix ${q(checkoutDir)} ci --ignore-scripts && ${patchStep}${configStep} && opencode service restart`,
+          `Pre-cutover workspace migration backup ${dryRun ? "planned" : "created"}. Full rollback (checkout + plugin sources + config + restart): ${rollbackCmd}`,
         )
       }
       backups.push(
@@ -2295,18 +2576,19 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     // -------------------------------------------------------------------------
     const targetBinDir = options.binDir !== undefined ? resolve(options.binDir) : defaultBinDir(manifest.homeDir)
     const canonicalOverrideTarget = resolve(
-      defaultOverrideTarget(manifest.platform, process.env, manifest.homeDir),
+      defaultOverrideTarget(manifest.platform, hostEnv, manifest.homeDir),
     )
     const removalContext: RemoveArtifactContext = {
       configDir,
       checkoutDir,
-      ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+      ...(hasSplitToolkit ? { toolkitDir } : {}),
       ...(site.pluginPaths !== undefined ? { pluginPaths: site.pluginPaths } : {}),
       ...(site.extraShims !== undefined ? { extraShims: site.extraShims } : {}),
       binDir: targetBinDir,
       desktopOverrideTarget: canonicalOverrideTarget,
       platform: manifest.platform,
       dryRun,
+      env: hostEnv,
       ...(site.legacyOwners !== undefined ? { legacyOwners: site.legacyOwners } : {}),
       deps: {
         uninstallCliShims: runUninstallShims,
@@ -2511,11 +2793,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         if (action.status === "removed") {
           shimsUpdated = true
           mutatedArtifacts = true
-          retiredArtifactKeys.add(artifactKey(retired))
+          retiredArtifactKeys.add(artifactKey(retired, manifest.platform))
           const label = retired.id ?? retired.path
           if (!removedShimsDone.includes(label)) removedShimsDone.push(label)
         } else if (action.status === "skipped") {
-          retiredArtifactKeys.add(artifactKey(retired))
+          retiredArtifactKeys.add(artifactKey(retired, manifest.platform))
         } else if (action.status === "refused") {
           managedArtifacts.push(retired)
           guidance.push(`Retained receipt for retired CLI shim ${retired.id ?? retired.path}: ${action.detail}`)
@@ -2648,11 +2930,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         if (action.status === "removed") {
           skillsChanged = true
           mutatedArtifacts = true
-          retiredArtifactKeys.add(artifactKey(retired))
+          retiredArtifactKeys.add(artifactKey(retired, manifest.platform))
           const label = retired.id ?? retired.path
           if (!removedSkillsDone.includes(label)) removedSkillsDone.push(label)
         } else if (action.status === "skipped") {
-          retiredArtifactKeys.add(artifactKey(retired))
+          retiredArtifactKeys.add(artifactKey(retired, manifest.platform))
         } else if (action.status === "refused") {
           managedArtifacts.push(retired)
           guidance.push(`Retained receipt for retired skill ${retired.id ?? retired.path}: ${action.detail}`)
@@ -2802,10 +3084,10 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       } else if (action.status === "removed") {
         desktopOverrideChanged = true
         mutatedArtifacts = true
-        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact))
+        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact, manifest.platform))
         steps.push({ name: "desktop-overrides", status: "changed", detail: action.detail })
       } else if (action.status === "skipped") {
-        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact))
+        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact, manifest.platform))
         steps.push({ name: "desktop-overrides", status: "ok", detail: action.detail })
       } else {
         managedArtifacts.push(previousDesktopArtifact)
@@ -2825,33 +3107,105 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     }
 
     // 6e. Atomic swap of staged opencode.jsonc (symlinks are ALWAYS replaced)
+    //     and retire any legacy sibling opencode.json once opencode.jsonc is in place.
     const existingConfigHash = isRegularFile(liveConfigPath) ? sha256SafeFile(liveConfigPath, configDir) : null
-    if (existingConfigHash === compiledConfigHash) {
+    const needsConfigWrite = existingConfigHash !== compiledConfigHash
+    if (!needsConfigWrite && !legacyJsonPresent) {
       configChanged = false
       steps.push({ name: "opencode-config", status: "ok", detail: "opencode.jsonc is already up to date." })
     } else if (dryRun) {
       configChanged = true
+      const detail = needsConfigWrite
+        ? legacyJsonPresent
+          ? `Would update ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}) and retire legacy ${legacyJsonConfigPath}.`
+          : `Would update ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`
+        : `opencode.jsonc is up to date; would retire legacy ${legacyJsonConfigPath}.`
       steps.push({
         name: "opencode-config",
         status: "planned",
-        detail: `Would update ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`,
+        detail,
       })
     } else {
-      try {
-        renameSync(stagedConfigPath, liveConfigPath)
-      } catch (error) {
-        const msg = `Failed to write ${liveConfigPath}: ${messageOf(error)}`
-        steps.push({ name: "opencode-config", status: "failed", detail: msg })
-        errors.push(msg)
-        return failWithPartialState(EXIT_ERROR)
+      const verifyLegacyJsonUnchanged = (): "unchanged" | "gone" => {
+        const currentStat = lstatSync(legacyJsonConfigPath, { throwIfNoEntry: false })
+        if (currentStat === undefined) return "gone"
+        if (legacyJsonWasSymlink) {
+          if (!currentStat.isSymbolicLink() || readlinkSync(legacyJsonConfigPath) !== legacyJsonLinkTarget) {
+            throw new Error(
+              `Refusing to retire ${legacyJsonConfigPath}: symlink changed during apply; unexpected changes were preserved.`,
+            )
+          }
+          return "unchanged"
+        }
+        if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+          throw new Error(
+            `Refusing to retire ${legacyJsonConfigPath}: entry type changed during apply; unexpected changes were preserved.`,
+          )
+        }
+        const currentHash = sha256SafeFile(legacyJsonConfigPath, configDir)
+        if (currentHash !== legacyJsonHash) {
+          throw new Error(
+            `Refusing to retire ${legacyJsonConfigPath}: file contents changed during apply; unexpected changes were preserved.`,
+          )
+        }
+        return "unchanged"
+      }
+      if (legacyJsonPresent) {
+        try {
+          verifyLegacyJsonUnchanged()
+        } catch (error) {
+          const msg = messageOf(error)
+          steps.push({ name: "opencode-config", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+      }
+      if (needsConfigWrite) {
+        try {
+          renameWithRetrySync(stagedConfigPath, liveConfigPath)
+        } catch (error) {
+          const msg = `Failed to write ${liveConfigPath}: ${messageOf(error)}`
+          steps.push({ name: "opencode-config", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+        configWritten = true
+      }
+      if (legacyJsonPresent) {
+        try {
+          if (verifyLegacyJsonUnchanged() === "unchanged") {
+            if (!legacyJsonWasSymlink && manifest.platform === "win32") {
+              try {
+                chmodSync(legacyJsonConfigPath, 0o600)
+              } catch {
+                // Best-effort clear of read-only attribute on verified regular file before unlinking on Windows.
+              }
+            }
+            unlinkSync(legacyJsonConfigPath)
+            if (legacyJsonBackup !== undefined) {
+              guidance.push(
+                `Legacy ${legacyJsonConfigPath} backed up and retired in favor of ${liveConfigPath}. Rollback: ${legacyJsonBackup.rollbackCommand}`,
+              )
+            }
+          }
+        } catch (error) {
+          const msg = `Failed to retire legacy ${legacyJsonConfigPath} after updating ${liveConfigPath}: ${messageOf(error)}`
+          steps.push({ name: "opencode-config", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
       }
       configChanged = true
-      configWritten = true
       mutatedArtifacts = true
+      const detail = needsConfigWrite
+        ? legacyJsonPresent
+          ? `Wrote ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}) and retired legacy ${legacyJsonConfigPath}.`
+          : `Wrote ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`
+        : `Retired legacy ${legacyJsonConfigPath} (opencode.jsonc already up to date).`
       steps.push({
         name: "opencode-config",
         status: "changed",
-        detail: `Wrote ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`,
+        detail,
       })
     }
   } finally {
@@ -2948,9 +3302,9 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   })
 
   const servicePackChanged =
-    configChanged && servicePackConfigChanged(previousConfigText, compiled, previousState, site)
+    configChanged && servicePackConfigChanged(previousConfigText, compiled, previousState, site, checkoutDir)
   const legacyPluginLayoutMigrated =
-    configChanged && legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+    configChanged && legacyPluginUrlsMigrated(previousConfigText, compiled, splitPluginPaths, basePluginPaths)
 
   const currentNeedsDesktop = desktopOverrideChanged
   const currentNeedsService =
@@ -2982,7 +3336,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
 
   let pendingRestart: PendingRestart | null = prevPending
   const xdgPaths = machinePaths(manifest)
-  const serviceRestartEnv = buildServiceEnv(process.env, {
+  const serviceRestartEnv = buildServiceEnv(hostEnv, {
     configHome: dirname(xdgPaths.config),
     dataHome: dirname(xdgPaths.data),
     stateHome: dirname(xdgPaths.state),

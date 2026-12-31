@@ -7,7 +7,7 @@ OpenCode V2 provider plugin (`gemini-lead`, model `gemini-4-neon`) that runs Gem
 - Official Antigravity CLI (`agy` / `agy.exe` on Windows x64), installed and signed in.
 - **macOS:** Launches `agy` under a [config shield](#config-shield) sandbox that hides user Antigravity customizations under `~/.gemini` while preserving sign-in, Keychain, caches, and workspace access.
 - **Windows:** Launches `agy.exe` with `--gemini-dir .opencode-gemini-lead --include-default-customizations=false` under a dedicated directory in the user's home so the Antigravity desktop app's settings are untouched. Only `ask_question` and `update_steps` are enabled as built-ins; OpenCode supplies file and shell tools. `acp/windows-job.ts` compiles a hidden .NET Framework supervisor (`windows-job.cs`) into `.local/agy-acp` on first launch and joins a kill-on-close Job Object so child processes terminate cleanly on exit.
-- **Linux / other platforms:** Scans `~/.gemini/config` directly for competing agents and MCP servers before launch.
+- **Linux / other platforms:** Nothing can hide personal customizations from `agy`, so the plugin [refuses to launch](#personal-customizations) while `~/.gemini` holds any and names the path to move.
 
 ## Architecture
 
@@ -32,7 +32,7 @@ Each active OpenCode chat owns one `agy` process, one ACP session, and one loopb
 | `identity.ts` | Persists per-chat random MCP server name and launch profile folder for prompt-cache stability |
 | `lead-agent.ts` | Generates restricted custom agent definitions (`--add-dir` + `--agent`) per chat |
 | `config-shield.ts` | macOS sandbox hiding personal `~/.gemini` customizations and verifying enforcement before launch |
-| `shadow.ts` | Fail-closed scanner refusing competing agent definitions, project MCP servers, or project hooks |
+| `shadow.ts` | Fail-closed scanner refusing competing agent definitions, project MCP servers or hooks, and personal customizations where no shield hides them |
 | `sync/` | History fingerprinting, durable `ctx.storage` session records, fork/resume reconciliation, and boundary catch-up |
 | `acp/` | Newline-delimited JSON-RPC 2.0 ACP client, connection, and process-tree lifecycle |
 
@@ -78,6 +78,7 @@ When orchestration's explicit lead-reporting policy filters a routine sub-lead p
 - **Restricted custom agent:** Launches pass `--add-dir <profile> --agent opencode-gemini-lead` using a per-chat ephemeral profile folder under `<XDG_DATA_HOME>/opencode/gemini-lead/launches/<random>/`. Built-ins are limited to `run_command`, `ask_question`, and `update_steps` (`inheritMcp: true`, `inheritCustomizations: false`), omitting file reading/editing/search and untracked delegation, workflow, swarm, scheduling, and browser tools.
 - **Shadow, MCP, and hook scans (`shadow.ts`):** Refuses launch if any workspace or ancestor customization directory defines a conflicting `opencode-gemini-lead` agent, any project `mcp_config.json`/`mcp.json` server, or any `hooks.json` hook. Enforces strict path-boundary, symlink, file-size, and depth limits, failing closed on violations.
 - <a id="config-shield"></a>**Config shield (macOS):** Runs `agy` in a macOS sandbox that blocks access to personal Antigravity customizations (`~/.gemini/config`, `AGENTS.md`, `GEMINI.md`, `skills`, `antigravity-cli/skills`, `antigravity-cli/hooks.json`, `antigravity-cli/mcp`, `mcp_oauth_tokens.json*`, `plugin_data`) and makes `antigravity-cli/settings.json` read-only. Verifies enforcement against real and synthetic paths before launching. Sandboxed `run_command` subprocesses cannot spawn nested sandboxes or setuid binaries (`swift build`, `sudo`, `crontab`, sandboxed Chrome), so the agent instructions direct those to OpenCode's `shell` tool.
+- <a id="personal-customizations"></a>**Personal customizations (Linux and others):** Without a config shield, launch is refused while any of these would reach `agy`: competing agents, MCP servers or hooks in `~/.gemini/config` and its plugins; `AGENTS.md`, `GEMINI.md`, `rules` or `skills` there; `~/.gemini/AGENTS.md`, `GEMINI.md` or `skills`; and `hooks.json`, `skills`, `mcp` or `plugin_data` in `~/.gemini/antigravity-cli`. Empty files and folders are fine, and so are the `mcp/opencode_*` folders `agy` keeps for this plugin's own endpoints. To launch, move the named path out of `~/.gemini`.
 - **Settings check:** Refuses launch if `settings.json` enables `permissions.allow`, `allowNonWorkspaceAccess`, or a `toolPermission` other than `request-review` or `strict`.
 - **Zero-model-call role check:** Before sending any prompt, verifies that `available_commands_update` matches `EXPECTED_LEAD_SLASH_COMMANDS` (`compact`, `plan`, `grill-me`, `learn`, `usage`) exactly, catching silent fallback to the default agent and locking out session-lifetime command drift.
 - **Fail-closed permission mapping:** Maps `agy`'s own tool permission prompts onto OpenCode rules (`shell`, `edit`, `read`, `webfetch`, `websearch`, `question`, `antigravity_update_steps`). Refuses unknown kinds, mismatched paths, symlinks escaping boundaries, wildcard targets, and any non-endpoint MCP server.
@@ -156,7 +157,7 @@ export default createGeminiLeadPlugin({
   idleMs: 15 * 60_000,
   maxProcesses: 12,
   launch: (directory, profile) => productionLaunch(directory, { profile }),
-  generateModel: async () => ({ providerID: "anthropic", modelID: "claude-opus-5-5" }),
+  generateModel: async () => ({ providerID: "anthropic", id: "claude-opus-5-5" }),
 })
 ```
 

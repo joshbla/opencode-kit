@@ -7,6 +7,7 @@ import {
 } from "@opencode-kit/core/instruction-fragments"
 import type { CompiledMachineTarget, CompiledMcpInventoryEntry } from "@opencode-kit/core/inventory"
 import { extendPluginPaths, isKnownPluginId, pluginUrl } from "@opencode-kit/core/plugin-paths"
+import { isActionPatternDenied, isAgentDisabled, readAgents, readPermissionRules, readPolicies } from "../config-layout.ts"
 import { DENY_ALL_PROVIDERS, type AgentConfig, type Permission, type ProviderPolicy } from "./base.ts"
 import { ABSENT, machinePaths, parseOverridePath, validateMachineManifest, type ConfigOverride, type MachineManifest } from "./machine.ts"
 import {
@@ -52,6 +53,7 @@ export type CompiledMachine = {
   readonly requiredDesktopOverrides: readonly string[]
   readonly requiredSecrets: readonly RequiredFile[]
   readonly requiredBinaries: readonly RequiredFile[]
+  readonly requiredCheckoutFiles: readonly RequiredFile[]
   /** By pack ID. */
   readonly restartClasses: Readonly<Record<string, RestartClass>>
   readonly instructionFragments: readonly InstructionFragment[]
@@ -93,8 +95,8 @@ const protectedPaths = (mcpDeniedAgents: readonly string[]) => [
   ...["plugin", "mcp", "provider", "experimental.policies"].map(path => ({ path, segments: path.split(".") })),
   ...mcpDeniedAgents.map(agent => ({ path: `agent.${agent}.permission`, segments: ["agent", agent, "permission"] })),
   // Other names OpenCode accepts for the same settings.
-  ...["plugins", "providers", "policies", "agents", "mode"].map(path => ({ path, segments: [path] })),
-  ...mcpDeniedAgents.flatMap(agent => ["permissions", "tools"].map(key => ({ path: `agent.${agent}.${key}`, segments: ["agent", agent, key] }))),
+  ...["plugins", "providers", "policies", "agents", "mode", "permissions"].map(path => ({ path, segments: [path] })),
+  ...mcpDeniedAgents.flatMap(agent => ["permissions", "tools", "disabled"].map(key => ({ path: `agent.${agent}.${key}`, segments: ["agent", agent, key] }))),
 ]
 
 /** Whether one path is the other, or contains it. */
@@ -141,18 +143,32 @@ function setOverrides(config: Record<string, unknown>, overrides: readonly Confi
 }
 
 /** What no override may undo. */
-function checkFinal(config: Record<string, any>, mcp: readonly McpEntry[], mcpDeniedAgents: readonly string[], hasSecret: (path: string) => boolean): string[] {
+function checkFinal(config: Record<string, unknown>, mcp: readonly McpEntry[], mcpDeniedAgents: readonly string[], hasSecret: (path: string) => boolean): string[] {
   const problems: string[] = []
-  const policies: unknown = config.experimental?.policies
-  const [first, ...rest] = Array.isArray(policies) ? policies : []
-  if (!isDeepStrictEqual(first, DENY_ALL_PROVIDERS)
-    || rest.some(policy => policy?.effect !== "deny" && (typeof policy?.resource !== "string" || policy.resource.includes("*")))) {
+  const policies = readPolicies(config)
+  const [first, ...rest] = policies
+  if (
+    !isDeepStrictEqual(first, DENY_ALL_PROVIDERS) ||
+    rest.some(policy => {
+      if (policy === null || typeof policy !== "object" || Array.isArray(policy)) return true
+      const entry = policy as Record<string, unknown>
+      return entry.effect !== "deny" && (typeof entry.resource !== "string" || entry.resource.includes("*"))
+    })
+  ) {
     problems.push("experimental.policies must deny every provider first, then allow providers by exact name")
   }
+  const agents = readAgents(config)
   for (const name of mcpDeniedAgents) {
-    const agent = config.agent?.[name]
-    if (agent?.disable === true) continue
-    for (const { toolPrefix } of mcp) if (agent?.permission?.[`${toolPrefix}*`] !== "deny") problems.push(`agent.${name} must be denied ${toolPrefix}*`)
+    const agent = Object.hasOwn(agents, name) ? agents[name] : undefined
+    if (isAgentDisabled(agent)) continue
+    const { rules, invalid } = readPermissionRules(agent, `agent.${name}`)
+    for (const entry of invalid) {
+      problems.push(`agent.${name}: ${entry.detail}`)
+    }
+    for (const { toolPrefix } of mcp) {
+      const denyAction = `${toolPrefix}*`
+      if (!isActionPatternDenied(rules, denyAction)) problems.push(`agent.${name} must be denied ${toolPrefix}*`)
+    }
   }
   // OpenCode replaces these in any string and turns a missing file or variable into empty text.
   const visit = (value: unknown): void => {
@@ -225,9 +241,13 @@ export function compileMachineConfig(input: MachineManifest, probes: CompileProb
     } catch (error) { problems.push(`Pack ${pack.id}: ${messageOf(error)}`) }
   }
 
-  const required = (kind: "secrets" | "binaries") => active.flatMap(({ pack, requires }) =>
+  const required = (kind: "secrets" | "binaries" | "checkoutFiles") => active.flatMap(({ pack, requires }) =>
     requires.flatMap(item => (item[kind] === undefined ? [] : item[kind]).map(need => ({ pack: pack.id, need }))))
-  const files = { secrets: new Map<string, { name: string; path: string; packs: Set<string> }>(), binaries: new Map<string, { name: string; path: string; packs: Set<string> }>() }
+  const files = {
+    secrets: new Map<string, { name: string; path: string; packs: Set<string> }>(),
+    binaries: new Map<string, { name: string; path: string; packs: Set<string> }>(),
+    checkoutFiles: new Map<string, { name: string; path: string; packs: Set<string> }>(),
+  }
   const record = (kind: keyof typeof files, name: string, path: string, pack: string) => {
     const known = files[kind].get(path)
     if (known === undefined) files[kind].set(path, { name, path, packs: new Set([pack]) })
@@ -257,6 +277,17 @@ export function compileMachineConfig(input: MachineManifest, probes: CompileProb
     const path = secret(need)
     if (!probes.hasSecret(path)) problems.push(`Pack ${pack} needs the secret file ${path}: create it${fix(pack)}`)
     else record("secrets", native.basename(path), path, pack)
+  }
+  for (const { pack, need } of required("checkoutFiles")) {
+    if (typeof need !== "string") continue
+    const normalized = need.replaceAll("\\", "/").replace(/^\/+/, "")
+    const parts = normalized.split("/").filter(Boolean)
+    if (normalized === "" || need.startsWith("/") || /^[A-Za-z]:[\\/]/.test(need) || parts.some(part => part === "." || part === "..")) {
+      problems.push(`Pack ${pack} declares an invalid checkout file path: ${JSON.stringify(need)}`)
+      continue
+    }
+    const path = native.join(machine.checkoutDir, ...parts)
+    record("checkoutFiles", normalized, path, pack)
   }
   // Contributions use the paths found above, so nothing is built from an incomplete machine.
   if (problems.length > 0) throw new CompileError([...new Set(problems)])
@@ -424,9 +455,10 @@ export function compileMachineConfig(input: MachineManifest, probes: CompileProb
     if (platform !== "win32" || definition.type !== "local" || !Array.isArray(command) || !/\.(cmd|bat)$/i.test(command[0])) return definition
     const [script, ...args] = command
     // Use the resolved shim (works across Node managers). Let argv serialization
-    // quote paths containing spaces. /s would strip those quotes. Reject shell
-    // expansion, command separators and any arguments needing further quoting.
-    if (/["%!*?&|<>^()\x00-\x1f]/.test(script) || args.some(arg => typeof arg !== "string" || !/^[a-z0-9@_.,:/=-]+$/i.test(arg))) {
+    // quote paths containing spaces (such as `C:\Program Files (x86)\...`). /s would
+    // strip those quotes. Reject shell expansion, command separators and any arguments
+    // needing further quoting.
+    if (/["%!*?&|<>^\x00-\x1f]/.test(script) || args.some(arg => typeof arg !== "string" || !/^[a-z0-9@_.,:/=-]+$/i.test(arg))) {
       problems.push(`Unsafe Windows batch command for MCP ${entry.id}; select a native executable`)
       return definition
     }
@@ -494,6 +526,7 @@ export function compileMachineConfig(input: MachineManifest, probes: CompileProb
     requiredDesktopOverrides: [...desktopOverrides].sort(),
     requiredSecrets: byPath("secrets"),
     requiredBinaries: byPath("binaries"),
+    requiredCheckoutFiles: byPath("checkoutFiles"),
     restartClasses,
     instructionFragments,
     mcpInventory,

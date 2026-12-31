@@ -43,6 +43,13 @@ function splitLines(text: string): DiffLine[] {
   return lines
 }
 
+function lineEndings(text: string): string {
+  const crlf = text.includes("\r\n")
+  const lf = /(?:^|[^\r])\n/.test(text)
+  if (crlf && lf) return "mixed"
+  return crlf ? "CRLF" : "LF"
+}
+
 function linesEqual(a: DiffLine, b: DiffLine): boolean {
   return a.raw === b.raw && a.hasNewline === b.hasNewline
 }
@@ -132,7 +139,8 @@ function formatRange(start: number, count: number): string {
 
 /**
  * Renders a deterministic unified diff between two text documents with no timestamps.
- * Returns an empty string when the inputs are identical.
+ * Returns an empty string when the inputs are identical. When only line endings differ, a note replaces the hunks,
+ * which would otherwise show every line removed and added back unchanged.
  */
 export function renderUnifiedDiff(
   oldText: string,
@@ -150,6 +158,10 @@ export function renderUnifiedDiff(
   }
   if (!Number.isSafeInteger(maxEditDistance) || maxEditDistance < 0) {
     throw new RangeError(`maxEditDistance must be a non-negative integer, got ${maxEditDistance}`)
+  }
+
+  if (oldText.replaceAll("\r\n", "\n") === newText.replaceAll("\r\n", "\n")) {
+    return `--- ${fromLabel}\n+++ ${toLabel}\n\\ line endings differ (${lineEndings(oldText)} -> ${lineEndings(newText)})\n`
   }
 
   const oldLines = splitLines(oldText)

@@ -47,7 +47,8 @@ const FRONTMATTER_KEY_VALUE = /^([a-zA-Z0-9_-]+):\s*(.+?)\s*$/
  * (no YAML parser dependency) and validates the body is non-empty and free of reserved fence markers.
  */
 export function parseRuleSource(raw: string, sourceLabel: string): ParsedRuleSource {
-  const normalized = raw.replaceAll("\r\n", "\n")
+  // Some Windows editors save a UTF-8 byte order mark.
+  const normalized = raw.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n")
   if (normalized.includes("\r")) {
     throw new Error(`${sourceLabel}: contains a bare carriage return (CR)`)
   }

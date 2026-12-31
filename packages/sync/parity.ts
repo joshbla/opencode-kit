@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
-import { extendPluginPaths, parsePluginLocation, type PluginPathMap } from "@opencode-kit/core/plugin-paths"
+import { extendPluginPaths, type PluginPathMap } from "@opencode-kit/core/plugin-paths"
 import {
   areActionPatternsDisjoint,
   invalidPluginId,
@@ -19,7 +19,16 @@ import {
   type NormalizedPermissions,
   type PermissionRule,
 } from "./config-layout.ts"
-import type { JsonObject as Json, ParityOutcome as Outcome, ParityPlugin as Plugin, ParitySame as Same, SiteParity } from "./site.ts"
+import {
+  parseSitePluginLocation,
+  resolveSitePluginPaths,
+  type JsonObject as Json,
+  type ParityOutcome as Outcome,
+  type ParityPlugin as Plugin,
+  type ParitySame as Same,
+  type SiteParity,
+  type SyncSite,
+} from "./site.ts"
 
 export type ParityItem = { readonly section: string; readonly key: string; readonly detail: string }
 export type ParityReport = {
@@ -61,14 +70,14 @@ const filePath = (url: string) => {
 
 type ParsedPlugin = Plugin & { readonly malformed?: boolean }
 
-function pluginsOf(config: Json, pluginPaths: PluginPathMap): ParsedPlugin[] {
+function pluginsOf(config: Json, pluginPaths: PluginPathMap, fallbackPluginPaths?: PluginPathMap): ParsedPlugin[] {
   return rawPluginEntries(config).map((entry, index) => {
     const parsedEntry = parsePluginEntry(entry)
     if (parsedEntry === null) {
       return { name: invalidPluginId(index), options: {}, malformed: true }
     }
     const { spec: source, options } = parsedEntry
-    const parsed = parsePluginLocation(source, pluginPaths)
+    const parsed = parseSitePluginLocation(source, pluginPaths, fallbackPluginPaths)
     if (parsed !== null) {
       return { name: parsed.pluginId, options: objectOf(options) }
     }
@@ -83,20 +92,34 @@ function pluginsOf(config: Json, pluginPaths: PluginPathMap): ParsedPlugin[] {
   })
 }
 
-/** Checkouts the configuration loads plugins from (supports both legacy `plugins/v2/*` and workspace `packages/*` layouts). */
-function checkoutsOf(config: Json, pluginPaths: PluginPathMap): string[] {
+/** Checkouts the configuration loads plugins from (supports legacy `plugins/v2/*`, workspace `packages/*`, and split `.toolkit/packages/*` layouts). */
+function checkoutsOf(config: Json, pluginPaths: PluginPathMap, fallbackPluginPaths?: PluginPathMap): string[] {
   const roots = readPluginEntries(config).flatMap(({ spec }) => {
-    const parsed = parsePluginLocation(spec, pluginPaths)
+    const parsed = parseSitePluginLocation(spec, pluginPaths, fallbackPluginPaths)
     if (parsed !== null && parsed.checkoutDir !== "") {
       return [parsed.checkoutDir.replaceAll("\\", "/").replace(/\/+$/, "")]
     }
     return []
   })
-  return [...new Set(roots)].sort((a, b) => b.length - a.length)
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const root of roots) {
+    const key = process.platform === "win32" || isWindowsAbsolutePath(root) ? root.toLowerCase() : root
+    if (!seen.has(key)) {
+      seen.add(key)
+      deduped.push(root)
+    }
+  }
+  return deduped.sort((a, b) => b.length - a.length)
 }
 
-function normalizer(config: Json, checkoutPaths: boolean, pluginPaths: PluginPathMap): (value: unknown) => unknown {
-  const roots = checkoutPaths ? checkoutsOf(config, pluginPaths) : []
+function normalizer(
+  config: Json,
+  checkoutPaths: boolean,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): (value: unknown) => unknown {
+  const roots = checkoutPaths ? checkoutsOf(config, pluginPaths, fallbackPluginPaths) : []
   const text = (value: string): string => {
     // `~` and the written-out home directory name the same secret.
     const result = value.replace(/\{file:([^}]*)\}/g, (_, path: string) => {
@@ -106,7 +129,10 @@ function normalizer(config: Json, checkoutPaths: boolean, pluginPaths: PluginPat
     const forward = result.replaceAll("\\", "/")
     if (checkoutPaths && isAbsolutePath(result) && baseName(result) === "node") return "<node>"
     for (const root of roots) {
-      const at = forward.indexOf(root)
+      const caseInsensitive = process.platform === "win32" || isWindowsAbsolutePath(root)
+      const haystack = caseInsensitive ? forward.toLowerCase() : forward
+      const needle = caseInsensitive ? root.toLowerCase() : root
+      const at = haystack.indexOf(needle)
       const next = forward[at + root.length]
       if (at !== -1 && (next === undefined || next === "/")) return `${forward.slice(0, at)}<checkout>${forward.slice(at + root.length)}`
     }
@@ -123,9 +149,17 @@ const sameSet = (a: unknown, b: unknown) => Array.isArray(a) && Array.isArray(b)
 const defaultLocationUpgrade = (key: string, before: Json) =>
   before[key] === undefined && LOCATION_OPTIONS.has(key) ? `the default ${key} is now explicit` : undefined
 
-function comparePlugins(existing: Json, compiled: Json, site: SiteParity, same: Same, note: Note, pluginPaths: PluginPathMap): void {
-  const rawBefore = pluginsOf(existing, pluginPaths)
-  const rawAfter = pluginsOf(compiled, pluginPaths)
+function comparePlugins(
+  existing: Json,
+  compiled: Json,
+  site: SiteParity,
+  same: Same,
+  note: Note,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): void {
+  const rawBefore = pluginsOf(existing, pluginPaths, fallbackPluginPaths)
+  const rawAfter = pluginsOf(compiled, pluginPaths, fallbackPluginPaths)
   for (const plugin of rawBefore) {
     if (plugin.malformed === true) note("discrepancy", "plugin", plugin.name, "existing plugin entry is malformed")
   }
@@ -169,10 +203,18 @@ function comparePlugins(existing: Json, compiled: Json, site: SiteParity, same: 
 
 // ---- Providers and policies ----
 
-function compareProviders(existing: Json, compiled: Json, site: SiteParity, same: Same, note: Note, pluginPaths: PluginPathMap): void {
+function compareProviders(
+  existing: Json,
+  compiled: Json,
+  site: SiteParity,
+  same: Same,
+  note: Note,
+  pluginPaths: PluginPathMap,
+  fallbackPluginPaths?: PluginPathMap,
+): void {
   const before = readProviders(existing)
   const after = readProviders(compiled)
-  const plugins = pluginsOf(compiled, pluginPaths).filter(plugin => plugin.malformed !== true)
+  const plugins = pluginsOf(compiled, pluginPaths, fallbackPluginPaths).filter(plugin => plugin.malformed !== true)
   for (const [id, value] of Object.entries(before)) {
     if (Object.hasOwn(after, id)) {
       if (same(value, after[id])) note("exact", "provider", id, "same definition")
@@ -438,7 +480,7 @@ function compareServers(existing: Json, compiled: Json, same: Same, note: Note):
         typeof rawNow[4] === "string" &&
         isWindowsAbsolutePath(rawNow[4]) &&
         /\.(?:cmd|bat)$/i.test(rawNow[4]) &&
-        !/["%!*?&|<>^()\x00-\x1f]/.test(rawNow[4]) &&
+        !/["%!*?&|<>^\x00-\x1f]/.test(rawNow[4]) &&
         rawNow.slice(5).every(arg => typeof arg === "string" && /^[a-z0-9@_.,:/=-]+$/i.test(arg))
       const [program, ...args] = isSafeCmdBatchWrapper ? rawNow.slice(4) : rawNow
       if (key === "command" && typeof first === "string" && typeof program === "string" && !/[\\/]/.test(first) && isAbsolutePath(program) && baseName(program) === baseName(first) && same(rest, args)) {
@@ -504,15 +546,21 @@ export function compareConfigParity(
     readonly normalizeCheckoutPaths?: boolean
     readonly parity?: SiteParity
     readonly pluginPaths?: Readonly<Record<string, string>>
+    readonly toolkitDir?: SyncSite["toolkitDir"]
+    readonly checkoutDir?: string
   } = {},
 ): ParityReport {
   const { normalizeCheckoutPaths = true, parity = {} } = options
-  const pluginPaths = extendPluginPaths(options.pluginPaths)
+  const pluginPaths = resolveSitePluginPaths(
+    { pluginPaths: options.pluginPaths, toolkitDir: options.toolkitDir },
+    options.checkoutDir,
+  )
+  const fallbackPluginPaths = extendPluginPaths(undefined)
   const items: Record<Outcome, ParityItem[]> = { exact: [], upgrade: [], discrepancy: [] }
   const note: Note = (outcome, section, key, detail) => { items[outcome].push({ section, key, detail }) }
   const [before, after] = [
-    normalizer(existingConfig, normalizeCheckoutPaths, pluginPaths),
-    normalizer(compiledConfig, normalizeCheckoutPaths, pluginPaths),
+    normalizer(existingConfig, normalizeCheckoutPaths, pluginPaths, fallbackPluginPaths),
+    normalizer(compiledConfig, normalizeCheckoutPaths, pluginPaths, fallbackPluginPaths),
   ]
   const same: Same = (a, b) => isDeepStrictEqual(before(a), after(b))
 
@@ -527,8 +575,8 @@ export function compareConfigParity(
   compareSettings(existingConfig, compiledConfig, "", SECTIONS, same, note)
   compareSettings(objectOf(existingConfig.experimental), objectOf(compiledConfig.experimental), "experimental.", new Set(["policies"]), same, note)
   comparePolicies(existingConfig, compiledConfig, note)
-  comparePlugins(existingConfig, compiledConfig, parity, same, note, pluginPaths)
-  compareProviders(existingConfig, compiledConfig, parity, same, note, pluginPaths)
+  comparePlugins(existingConfig, compiledConfig, parity, same, note, pluginPaths, fallbackPluginPaths)
+  compareProviders(existingConfig, compiledConfig, parity, same, note, pluginPaths, fallbackPluginPaths)
   comparePermissions(readPermissionRules(existingConfig, "existing"), readPermissionRules(compiledConfig, "compiled"), "permission", "", note)
   compareAgents(existingConfig, compiledConfig, same, note)
   compareServers(existingConfig, compiledConfig, same, note)

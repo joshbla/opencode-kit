@@ -1,6 +1,14 @@
 // What a repository supplies to oc-sync: its settings, packs, presets, accounts, patches and rule layers.
 // Nothing under packages/sync may name a particular site; a site is always passed in.
-import { resolve } from "node:path"
+import { isAbsolute, relative, resolve } from "node:path"
+import {
+  extendPluginPaths,
+  parsePluginLocation,
+  PLUGIN_PATHS,
+  prefixPluginPaths,
+  type ParsedPluginLocation,
+  type PluginPathMap,
+} from "@opencode-kit/core/plugin-paths"
 import type { XdgPaths } from "@opencode-kit/core/runtime"
 import type { CliShimDefinition } from "./cli-shims.ts"
 import {
@@ -181,6 +189,61 @@ export type SyncSite = EngineSite & {
 /** Resolves the public toolkit directory for `site` (defaults to `checkoutDir`). */
 export function resolveToolkitDir(site: Pick<SyncSite, "toolkitDir"> | undefined, checkoutDir: string): string {
   return site?.toolkitDir !== undefined ? site.toolkitDir(checkoutDir) : checkoutDir
+}
+
+/**
+ * Returns the normalized POSIX relative prefix from `checkoutDir` to `site.toolkitDir(checkoutDir)`
+ * (e.g. `".toolkit"`) when the site uses a nested split-toolkit layout, or `undefined` otherwise.
+ */
+export function resolveToolkitRelPrefix(
+  site: Pick<SyncSite, "toolkitDir"> | undefined,
+  checkoutDir?: string,
+): string | undefined {
+  if (site?.toolkitDir === undefined) return undefined
+  const probeRoot = checkoutDir !== undefined ? resolve(checkoutDir) : resolve("/__opencode_checkout__")
+  const toolkitRoot = resolve(site.toolkitDir(probeRoot))
+  const rel = relative(probeRoot, toolkitRoot).replaceAll("\\", "/").replace(/^\/+|\/+$/g, "")
+  if (rel === "" || rel === "." || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+    return undefined
+  }
+  return rel
+}
+
+/**
+ * Builds a split-aware `PluginPathMap` for `site` where public toolkit plugins resolve under the
+ * nested toolkit prefix (e.g. `.toolkit/packages/<name>`) while explicit `site.pluginPaths` entries
+ * keep their checkout-relative paths.
+ */
+export function resolveSitePluginPaths(
+  site: Pick<SyncSite, "pluginPaths" | "toolkitDir"> | undefined,
+  checkoutDir?: string,
+): PluginPathMap {
+  const prefix = resolveToolkitRelPrefix(site, checkoutDir)
+  if (prefix === undefined) return extendPluginPaths(site?.pluginPaths)
+  const prefixedPublic = prefixPluginPaths(PLUGIN_PATHS, prefix)
+  if (site?.pluginPaths === undefined) return prefixedPublic
+  for (const [id, relDir] of Object.entries(site.pluginPaths)) {
+    if (id.trim() === "") throw new Error("Plugin path entry ID must be non-empty")
+    if (typeof relDir !== "string" || relDir.trim() === "") throw new Error(`Plugin path for "${id}" must be non-empty`)
+  }
+  return { ...prefixedPublic, ...site.pluginPaths }
+}
+
+/**
+ * Parses a plugin location using `primaryPaths` (such as a split-toolkit map) first, then falls back
+ * to `fallbackPaths` (such as unprefixed `packages/*`) so pre-split configs continue to parse cleanly.
+ */
+export function parseSitePluginLocation(
+  specifier: string,
+  primaryPaths: PluginPathMap,
+  fallbackPaths?: PluginPathMap,
+): ParsedPluginLocation | null {
+  const parsed = parsePluginLocation(specifier, primaryPaths)
+  if (parsed !== null) return parsed
+  if (fallbackPaths !== undefined && fallbackPaths !== primaryPaths) {
+    return parsePluginLocation(specifier, fallbackPaths)
+  }
+  return null
 }
 
 /** Absolute previous skill source roots declared by `legacyOwners.skillSourceDirs`. */

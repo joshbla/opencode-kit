@@ -181,6 +181,11 @@ const HARD_ERROR_KINDS = new Set<CheckReasonKind>([
 
 const DEFAULT_GIT_TIMEOUT_MS = 10_000
 
+// Registered Windows PowerShell AUMID so Windows 10/11 Action Center accepts toast notifications
+// without requiring a separate Start Menu shortcut registration.
+const WINDOWS_POWERSHELL_AUMID =
+  "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"
+
 const WINDOWS_TOAST_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$title = [System.Security.SecurityElement]::Escape($env:OPENCODE_NOTIFY_TITLE)",
@@ -190,7 +195,21 @@ const WINDOWS_TOAST_SCRIPT = [
   "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument",
   "$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$title</text><text id='2'>$body</text></binding></visual></toast>\")",
   "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)",
-  "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OpenCode').Show($toast)",
+  `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('${WINDOWS_POWERSHELL_AUMID}').Show($toast)`,
+].join("; ")
+
+// PowerShell 7+ (pwsh) runs on .NET Core/.NET 8+ where `ContentType = WindowsRuntime` is unsupported.
+// Fall back to WinForms NotifyIcon balloon notifications on Windows when powershell.exe is unavailable.
+const PWSH_BALLOON_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -AssemblyName System.Windows.Forms",
+  "Add-Type -AssemblyName System.Drawing",
+  "$icon = New-Object System.Windows.Forms.NotifyIcon",
+  "$icon.Icon = [System.Drawing.SystemIcons]::Information",
+  "$icon.Visible = $true",
+  "$icon.ShowBalloonTip(5000, $env:OPENCODE_NOTIFY_TITLE, $env:OPENCODE_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info)",
+  "Start-Sleep -Milliseconds 250",
+  "$icon.Dispose()",
 ].join("; ")
 
 function messageOf(error: unknown): string {
@@ -279,8 +298,15 @@ function sanitizeNotificationText(value: string, maxLength: number): string {
   return `${cleaned.slice(0, Math.max(0, maxLength - 3)).trimEnd()}...`
 }
 
-function hasNonEmptyEnv(env: NodeJS.ProcessEnv, name: string): boolean {
-  const value = env[name]
+function readEnvValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== "win32") return env[name]
+  const upper = name.toUpperCase()
+  const entry = Object.entries(env).find(([key]) => key.toUpperCase() === upper)
+  return entry?.[1]
+}
+
+function hasNonEmptyEnv(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): boolean {
+  const value = readEnvValue(env, name, platform)
   return typeof value === "string" && value.trim().length > 0
 }
 
@@ -298,7 +324,7 @@ export function buildOsNotificationCommand(
   const safeBody = sanitizedBody.length > 0 ? sanitizedBody : "Action needed."
 
   if (platform === "darwin") {
-    if (hasNonEmptyEnv(env, "SSH_CONNECTION") || hasNonEmptyEnv(env, "SSH_TTY")) {
+    if (hasNonEmptyEnv(env, "SSH_CONNECTION", platform) || hasNonEmptyEnv(env, "SSH_TTY", platform)) {
       return { skipReason: "Skipped macOS notification in SSH session." }
     }
     return {
@@ -320,7 +346,7 @@ export function buildOsNotificationCommand(
   }
 
   if (platform === "linux") {
-    if (!hasNonEmptyEnv(env, "DISPLAY") && !hasNonEmptyEnv(env, "WAYLAND_DISPLAY")) {
+    if (!hasNonEmptyEnv(env, "DISPLAY", platform) && !hasNonEmptyEnv(env, "WAYLAND_DISPLAY", platform)) {
       return { skipReason: "Skipped Linux notification in headless session (no DISPLAY or WAYLAND_DISPLAY)." }
     }
     return {
@@ -332,11 +358,13 @@ export function buildOsNotificationCommand(
   }
 
   if (platform === "win32") {
-    const sessionName = typeof env.SESSIONNAME === "string" ? env.SESSIONNAME.trim().toLowerCase() : ""
-    const isCi = typeof env.CI === "string" && env.CI.trim().toLowerCase() === "true"
+    const rawSession = readEnvValue(env, "SESSIONNAME", platform)
+    const sessionName = typeof rawSession === "string" ? rawSession.trim().toLowerCase() : ""
+    const rawCi = readEnvValue(env, "CI", platform)
+    const isCi = typeof rawCi === "string" && rawCi.trim().toLowerCase() === "true"
     if (
-      hasNonEmptyEnv(env, "SSH_CONNECTION") ||
-      hasNonEmptyEnv(env, "SSH_TTY") ||
+      hasNonEmptyEnv(env, "SSH_CONNECTION", platform) ||
+      hasNonEmptyEnv(env, "SSH_TTY", platform) ||
       sessionName === "services" ||
       isCi
     ) {
@@ -346,17 +374,10 @@ export function buildOsNotificationCommand(
       OPENCODE_NOTIFY_TITLE: safeTitle,
       OPENCODE_NOTIFY_BODY: safeBody,
     }
-    const psArgs = [
-      "-NoProfile",
-      "-NonInteractive",
-      "-WindowStyle",
-      "Hidden",
-      "-Command",
-      WINDOWS_TOAST_SCRIPT,
-    ]
+    const baseArgs = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]
     return {
-      spec: { command: "powershell.exe", args: psArgs, env: notifyEnv },
-      fallbackSpecs: [{ command: "pwsh", args: psArgs, env: notifyEnv }],
+      spec: { command: "powershell.exe", args: [...baseArgs, WINDOWS_TOAST_SCRIPT], env: notifyEnv },
+      fallbackSpecs: [{ command: "pwsh", args: [...baseArgs, PWSH_BALLOON_SCRIPT], env: notifyEnv }],
     }
   }
 

@@ -118,7 +118,8 @@ export function buildFleetRemoteCommand(
 
   const targetShell = detectFleetTargetShell(machine)
   if (targetShell === "powershell") {
-    return `$env:PATH = ${quotePowerShellLiteral(machine.path)}; & ${args.join(" ")}; exit $LASTEXITCODE`
+    const psArgs = ["oc-sync.cmd", ...args.slice(1)]
+    return `$env:PATH = ${quotePowerShellLiteral(machine.path)} + ';' + $env:PATH; & ${psArgs.join(" ")}; exit $LASTEXITCODE`
   }
   if (targetShell === "unsupported-windows") {
     const label = machine.alias !== undefined ? ` ${JSON.stringify(machine.alias)}` : ""

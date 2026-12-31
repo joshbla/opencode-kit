@@ -2,13 +2,13 @@
 // override so Desktop's header context ring, compact popover, and Context tab ring skip all-zero
 // assistant steps. Why it exists, how to verify it, and when to remove it:
 // packages/context-gauge/README.md.
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, relative, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { compatOverride, loadCompatManifest, resolveCompatManifestPath } from "@opencode-kit/core/compat"
+import { compatOverride, detectHost, loadCompatManifest, resolveCompatManifestPath } from "@opencode-kit/core/compat"
 import { isInsideNodeModules } from "@opencode-kit/core/runtime"
-import { binaryVersion, stockEnvironment, testAppPath } from "@opencode-kit/core/stock-app"
+import { removeInstalled, siblingOf, swapInto, type SwapOptions } from "./swap.ts"
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = isInsideNodeModules(MODULE_DIR) ? undefined : resolve(MODULE_DIR, "../..")
@@ -70,25 +70,48 @@ export function checkOpenCodeVersion(version: string, expected: string = expecte
   return version
 }
 
+/** The CLI that `V2_TEST_APP_PATH` names: the app's folder or the program itself. Undefined leaves the search to `detectHost`. */
+export function testAppBinary(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const app = env.V2_TEST_APP_PATH
+  if (app === undefined || app === "" || (env.V2_TEST_BINARY_PATH !== undefined && env.V2_TEST_BINARY_PATH !== "")) return undefined
+  if (statSync(app, { throwIfNoEntry: false })?.isDirectory() !== true) return app
+  if (platform === "darwin") return join(app, "Contents", "Resources", "opencode-cli")
+  return join(app, platform === "win32" ? "opencode-cli.exe" : "opencode-cli")
+}
+
+/** Checks a version the caller already knows (`installedVersion`, or its older name `openCodeVersion`), or else the installed
+ * OpenCode's. A custom target can belong to another installation, so for one that is done only with `verifyVersion`. */
 export function verifyOpenCodeVersion(options: {
   openCodeVersion?: string
+  installedVersion?: string
   explicitTarget?: boolean
+  verifyVersion?: boolean
   appBinary?: string
   repository?: string
 } = {}): VersionCheckResult {
   const expected = expectedOpenCodeVersionFor(options.repository)
-  if (options.openCodeVersion !== undefined) {
-    return { status: "verified", version: checkOpenCodeVersion(options.openCodeVersion, expected) }
-  }
-  if (options.explicitTarget === true) {
+  const known = options.installedVersion !== undefined ? options.installedVersion : options.openCodeVersion
+  if (known !== undefined) return { status: "verified", version: checkOpenCodeVersion(known, expected) }
+  if (options.explicitTarget === true && options.verifyVersion !== true) {
     return { status: "unverified", reason: "custom --target requested without explicit OpenCode version" }
   }
-  const binary = options.appBinary ?? join(testAppPath(), "Contents", "Resources", "opencode-cli")
-  if (!existsSync(binary)) {
-    return { status: "unverified", reason: `installed OpenCode CLI binary not found at ${binary}` }
+  const { binary } = detectHost({ binaryPath: options.appBinary !== undefined ? options.appBinary : testAppBinary(), packages: [] })
+  if (binary.status === "missing") return { status: "unverified", reason: binary.reason }
+  if (binary.status === "unreadable") return { status: "unverified", reason: `${binary.path}: ${binary.reason}` }
+  return { status: "verified", version: checkOpenCodeVersion(binary.version, expected) }
+}
+
+/** Whether `targetDir` is somewhere other than where this machine's Desktop looks, however the path is written. */
+export function isCustomTarget(targetDir: string | undefined, defaultTarget: string = defaultOverrideTarget(), platform: NodeJS.Platform = process.platform): boolean {
+  if (targetDir === undefined) return false
+  const canonical = (path: string): string => {
+    const absolute = resolve(path)
+    if (existsSync(absolute)) return realpathSync(absolute)
+    const parent = dirname(absolute)
+    return parent === absolute ? absolute : join(canonical(parent), basename(absolute))
   }
-  const installed = binaryVersion(binary, stockEnvironment({ PATH: process.env.PATH, HOME: process.env.HOME }))
-  return { status: "verified", version: checkOpenCodeVersion(installed, expected) }
+  const key = (path: string) => platform === "win32" ? canonical(path).toLowerCase() : canonical(path)
+  return key(targetDir) !== key(defaultTarget)
 }
 
 function formatVersionNote(result: VersionCheckResult): string {
@@ -148,6 +171,30 @@ function assertManagedOrEmpty(
         `Refusing to ${action} legacy-marked directory ${targetDir}: override file(s) have been modified: ${diff.changed.join(", ")}.`,
       )
     }
+  }
+}
+
+/** Every entry below `dir`, links and folders included, with what shows that a file was rewritten. */
+function snapshot(dir: string): Map<string, string> {
+  const out = new Map<string, string>()
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() !== true) return out
+  for (const rel of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+    const stat = lstatSync(join(dir, rel), { throwIfNoEntry: false })
+    if (stat === undefined) continue
+    out.set(rel, stat.isDirectory() ? "directory" : `${stat.mode}:${stat.size}:${stat.mtimeMs}`)
+  }
+  return out
+}
+
+/** Checks `targetDir`, and returns the same check for the copy moved out of the way, which also refuses anything added or
+ * rewritten since. */
+function checkOwnership(targetDir: string, action: "replace" | "remove", options: Parameters<typeof assertManagedOrEmpty>[2]): (moved: string) => void {
+  const before = snapshot(targetDir)
+  assertManagedOrEmpty(targetDir, action, options)
+  return moved => {
+    assertManagedOrEmpty(moved, action, options)
+    const unexpected = [...snapshot(moved)].filter(([rel, state]) => before.get(rel) !== state).map(([rel]) => rel)
+    if (unexpected.length > 0) throw new Error(`Its contents changed meanwhile: ${unexpected.join(", ")}.`)
   }
 }
 
@@ -213,9 +260,12 @@ export function installContextGauge(options: {
   targetDir?: string
   allowWorktree?: boolean
   openCodeVersion?: string
+  installedVersion?: string
+  verifyVersion?: boolean
   appBinary?: string
   legacyMarkers?: readonly string[]
   allowLegacyChanges?: boolean
+  swap?: Omit<SwapOptions, "verify">
 } = {}): string {
   const repository = options.repository !== undefined ? options.repository : REPO_ROOT
   const repoSourceDir = options.repository !== undefined ? join(options.repository, "packages", "context-gauge", "gui") : undefined
@@ -234,7 +284,9 @@ export function installContextGauge(options: {
 
   const versionResult = verifyOpenCodeVersion({
     openCodeVersion: options.openCodeVersion,
-    explicitTarget,
+    installedVersion: options.installedVersion,
+    verifyVersion: options.verifyVersion,
+    explicitTarget: isCustomTarget(options.targetDir),
     appBinary: options.appBinary,
     repository,
   })
@@ -244,21 +296,28 @@ export function installContextGauge(options: {
     throw new Error(`Incomplete context-gauge override source at ${sourceDir}.`)
   }
 
-  assertManagedOrEmpty(targetDir, "replace", {
+  const verify = checkOwnership(targetDir, "replace", {
     legacyMarkers: options.legacyMarkers,
     sourceDir,
     allowLegacyChanges: options.allowLegacyChanges,
   })
 
-  rmSync(targetDir, { recursive: true, force: true })
-  mkdirSync(targetDir, { recursive: true })
-  for (const rel of files) {
-    const dest = join(targetDir, rel)
-    mkdirSync(dirname(dest), { recursive: true })
-    cpSync(join(sourceDir, rel), dest, { dereference: true })
+  const staging = siblingOf(targetDir, "staging")
+  let note: string
+  try {
+    mkdirSync(staging, { recursive: true })
+    for (const rel of files) {
+      const dest = join(staging, rel)
+      mkdirSync(dirname(dest), { recursive: true })
+      cpSync(join(sourceDir, rel), dest, { dereference: true })
+    }
+    writeFileSync(join(staging, OVERRIDE_MARKER_FILE), OVERRIDE_MARKER_CONTENT)
+    note = swapInto(staging, targetDir, { ...options.swap, verify })
+  } catch (error) {
+    try { rmSync(staging, { recursive: true, force: true }) } catch { console.warn(`Could not delete ${staging}; delete it yourself.`) }
+    throw error
   }
-  writeFileSync(join(targetDir, OVERRIDE_MARKER_FILE), OVERRIDE_MARKER_CONTENT)
-  return `Installed Desktop context override (${files.length} files, ${formatVersionNote(versionResult)}) at ${targetDir}. Restart Desktop and approve the one-time override trust prompt.`
+  return `Installed Desktop context override (${files.length} files, ${formatVersionNote(versionResult)}) at ${targetDir}. Restart Desktop and approve the one-time override trust prompt.${note}`
 }
 
 export function checkContextGauge(options: {
@@ -266,6 +325,8 @@ export function checkContextGauge(options: {
   sourceDir?: string
   targetDir?: string
   openCodeVersion?: string
+  installedVersion?: string
+  verifyVersion?: boolean
   appBinary?: string
   legacyMarkers?: readonly string[]
 } = {}): string {
@@ -273,12 +334,13 @@ export function checkContextGauge(options: {
   const sourceDir = options.sourceDir !== undefined
     ? options.sourceDir
     : (repoSourceDir !== undefined && existsSync(repoSourceDir) ? repoSourceDir : overrideSourceDir)
-  const explicitTarget = options.targetDir !== undefined
   const targetDir = options.targetDir ?? defaultOverrideTarget()
 
   const versionResult = verifyOpenCodeVersion({
     openCodeVersion: options.openCodeVersion,
-    explicitTarget,
+    installedVersion: options.installedVersion,
+    verifyVersion: options.verifyVersion,
+    explicitTarget: isCustomTarget(options.targetDir),
     appBinary: options.appBinary,
     repository: options.repository,
   })
@@ -307,18 +369,19 @@ export function removeContextGauge(options: {
   sourceDir?: string
   legacyMarkers?: readonly string[]
   allowLegacyChanges?: boolean
+  swap?: Omit<SwapOptions, "verify">
 } = {}): string {
   const targetDir = options.targetDir ?? defaultOverrideTarget()
   if (!existsSync(targetDir)) {
     return `Desktop context override at ${targetDir} is already absent.`
   }
-  assertManagedOrEmpty(targetDir, "remove", {
+  const verify = checkOwnership(targetDir, "remove", {
     legacyMarkers: options.legacyMarkers,
     sourceDir: options.sourceDir ?? overrideSourceDir,
     allowLegacyChanges: options.allowLegacyChanges,
   })
-  rmSync(targetDir, { recursive: true, force: true })
-  return `Removed Desktop context override at ${targetDir}. Restart Desktop to restore the built-in context ring.`
+  const note = removeInstalled(targetDir, { ...options.swap, verify })
+  return `Removed Desktop context override at ${targetDir}. Restart Desktop to restore the built-in context ring.${note}`
 }
 
 function parseArgs(args: string[]): { mode: "install" | "check" | "remove"; targetDir?: string } {
@@ -326,9 +389,11 @@ function parseArgs(args: string[]): { mode: "install" | "check" | "remove"; targ
   let targetDir: string | undefined
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]
-    if (arg === "--check") {
+    if (arg === "install") {
+      mode = "install"
+    } else if (arg === "--check" || arg === "check") {
       mode = "check"
-    } else if (arg === "--remove") {
+    } else if (arg === "--remove" || arg === "uninstall") {
       mode = "remove"
     } else if (arg === "--target") {
       const value = args[i + 1]
@@ -336,7 +401,7 @@ function parseArgs(args: string[]): { mode: "install" | "check" | "remove"; targ
       targetDir = resolve(value)
       i += 1
     } else {
-      throw new Error("Usage: node scripts/context-gauge-install.ts [--check | --remove] [--target <dir>]")
+      throw new Error("Usage: node packages/context-gauge/installer.ts [install | check | uninstall] [--target <dir>] (--check and --remove also work)")
     }
   }
   return { mode, targetDir }

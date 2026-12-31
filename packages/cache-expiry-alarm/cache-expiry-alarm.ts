@@ -76,6 +76,13 @@ function clockExpression(expression: string): string | undefined {
 
 /** Deliberately a small recognizer, not a shell interpreter. Never evaluate input. */
 export function pureWait(command: string, threshold: number): boolean {
+  // These narrowly matched CMD forms cannot contain command chaining, expansions, or other shell syntax.
+  // A loopback ping sends its first packet immediately, so account only for the gaps between packets.
+  const cmdTimeout = /^timeout\s+\/t\s+(\d+)(?:\s+\/nobreak)?$/i.exec(command.trim())
+  if (cmdTimeout !== null) return Number(cmdTimeout[1]) > threshold
+  const cmdPing = /^ping\s+-n\s+(\d+)\s+(127\.0\.0\.1|localhost|::1)(?:\s*>\s*nul)?$/i.exec(command.trim())
+  if (cmdPing !== null) return Math.max(0, Number(cmdPing[1]) - 1) > threshold
+
   let text = command.trim().replace(/;\s*$/, "").trim()
   // Only inert numeric assignments or the standard epoch-clock read may precede sleep.
   // Arbitrary command substitutions and real work are deliberately not recognized.

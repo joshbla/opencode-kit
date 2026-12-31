@@ -1,4 +1,28 @@
-# Enforce LF line endings on executable bin entrypoints so Windows checkouts
-# with core.autocrlf=true do not dirty them when npm normalizes shebang lines
-# during install.
-packages/*/cli.ts text eol=lf
+# Check text out with LF on every platform, so shebang lines, content hashes and
+# fixtures match regardless of core.autocrlf.
+* text=auto eol=lf
+
+# Windows command scripts need CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.mp4 binary
+*.mov binary
+*.webm binary
+*.wav binary
+*.m4a binary
+*.flac binary
+*.pdf binary
+*.zip binary
+*.tgz binary
+*.gz binary
+*.exe binary
+*.dll binary
+*.dylib binary
+*.so binary

@@ -18,6 +18,7 @@ import {
   writeSync,
 } from "node:fs"
 import { homedir, hostname } from "node:os"
+import * as path from "node:path"
 import { basename, join, resolve } from "node:path"
 import {
   hasSymlinkAncestor,
@@ -130,10 +131,20 @@ export function snapshotCacheDirFor(
   assertSafeCopyKey(copyKey)
   const snapshotsRoot = resolve(stateDir, "snapshots")
   const candidate = resolve(snapshotsRoot, machineAlias, copyKey)
-  if (!candidate.startsWith(`${snapshotsRoot}/`)) {
+  if (!isSnapshotPathWithinRoot(snapshotsRoot, candidate)) {
     throw new Error(`Snapshot cache path escapes cache root: ${candidate}`)
   }
   return candidate
+}
+
+/** Check path containment using the same path rules that created the paths. */
+export function isSnapshotPathWithinRoot(
+  root: string,
+  candidate: string,
+  pathApi: Pick<typeof path, "relative" | "isAbsolute" | "sep"> = path,
+): boolean {
+  const rel = pathApi.relative(root, candidate)
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(rel)
 }
 
 /** Drops caches of unregistered machines and deleted worktrees. Decided from local state only. */

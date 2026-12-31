@@ -240,8 +240,14 @@ test("programs are found on PATH by the platform's rules", posixOnly, t => {
   assert.equal(resolveOnPath("tool", { platform: "linux", env: {} }), undefined)
   assert.equal(resolveOnPath("tool", { platform: "linux", env: {}, pathDirs: [second] }), join(second, "tool"))
   assert.equal(isExecutableFile(join(root, "none")), false)
-  // Windows rules, with a file that exists on this system.
-  assert.equal(isExecutableFile(join(first, "tool"), "win32"), true)
+  // Windows rules require launchable extensions (.exe, .com, .cmd, .bat) regardless of POSIX +x bits.
+  assert.equal(isExecutableFile(join(first, "tool"), "win32"), false)
+  put(join(first, "tool.exe"), "", 0o644)
+  put(join(first, "tool.cmd"), "", 0o644)
+  put(join(first, "tool.txt"), "", 0o755)
+  assert.equal(isExecutableFile(join(first, "tool.exe"), "win32"), true)
+  assert.equal(isExecutableFile(join(first, "tool.cmd"), "win32"), true)
+  assert.equal(isExecutableFile(join(first, "tool.txt"), "win32"), false)
   const probes = createHostProbes({ platform: "linux", env })
   assert.equal(probes.resolveBinary("tool"), join(second, "tool"))
   assert.equal(probes.hasBinary(join(first, "tool")), false)

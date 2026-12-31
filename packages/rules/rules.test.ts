@@ -65,6 +65,19 @@ function withTempDir(run: (dir: string) => void): void {
   }
 }
 
+const NO_SYMLINKS = "creating file symlinks needs Developer Mode or elevation on Windows"
+
+/** False when this Windows account may not create file symlinks. */
+function linkFile(target: string, path: string): boolean {
+  try {
+    symlinkSync(target, path, "file")
+    return true
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") return false
+    throw error
+  }
+}
+
 // ---- diff.ts ----
 
 test("renderUnifiedDiff handles identical, empty, boundary edits, and custom labels with no timestamps", () => {
@@ -107,7 +120,8 @@ test("renderUnifiedDiff handles CRLF, Unicode, and missing trailing newlines", (
   assert.equal(crlfEdit, "--- a\n+++ b\n@@ -1,2 +1,2 @@\n one\n-two\n+THREE\n")
 
   const crlfVsLf = renderUnifiedDiff("same\r\n", "same\n")
-  assert.notEqual(crlfVsLf, "")
+  assert.equal(crlfVsLf, "--- a\n+++ b\n\\ line endings differ (CRLF -> LF)\n")
+  assert.equal(renderUnifiedDiff("a\nb\n", "a\r\nb\n"), "--- a\n+++ b\n\\ line endings differ (LF -> mixed)\n")
 
   const unicode = renderUnifiedDiff("café\n日本語\nrocket 🚀\n", "café\n日本語!\nrocket 🚀\n")
   assert.equal(unicode, "--- a\n+++ b\n@@ -1,3 +1,3 @@\n café\n-日本語\n+日本語!\n rocket 🚀\n")
@@ -148,6 +162,7 @@ test("parseRuleSource strictly validates frontmatter and body", () => {
     parseRuleSource("---\nscope: primary\n---\n\n# Heading\n\nBody.\n", "test.md"),
     { scope: "primary", body: "# Heading\n\nBody." },
   )
+  assert.deepEqual(parseRuleSource("\uFEFF---\r\nscope: all\r\n---\r\nBody.\r\n", "bom.md"), { scope: "all", body: "Body." })
   assert.deepEqual(
     parseRuleSource("---\r\nscope: subagent\r\n---\r\nLine 1\r\nLine 2\r\n", "crlf.md"),
     { scope: "subagent", body: "Line 1\nLine 2" },
@@ -205,15 +220,22 @@ test("loadRuleLayers loads core and personal rules in deterministic sorted order
     writeFileSync(join(coreDir, "99-execution.md"), "---\nscope: all\n---\nDuplicate.\n")
     assert.throws(() => loadRuleLayers(dir), /Duplicate rule fragment id "core\.execution"/)
     rmSync(join(coreDir, "99-execution.md"))
+  })
+})
 
+test("loadRuleLayers rejects symlinked rule files", t => {
+  withTempDir(dir => {
+    const coreDir = join(dir, "core")
+    mkdirSync(coreDir)
+    mkdirSync(join(dir, "personal"))
     const outside = join(dir, "outside.md")
     writeFileSync(outside, "---\nscope: all\n---\nOutside.\n")
-    symlinkSync(outside, join(coreDir, "03-link.md"))
+    if (!linkFile(outside, join(coreDir, "03-link.md"))) return t.skip(NO_SYMLINKS)
     assert.throws(() => loadRuleLayers(dir), /must be a regular file, not a symlink/)
   })
 })
 
-test("resolveLocalMachineRules detects local vs legacy vs none and rejects symlinks/directories", () => {
+test("resolveLocalMachineRules detects local vs legacy vs none and rejects directories", () => {
   withTempDir(dir => {
     const configDir = join(dir, "config")
     const checkoutDir = join(dir, "checkout")
@@ -264,19 +286,22 @@ test("resolveLocalMachineRules detects local vs legacy vs none and rejects symli
       text: "## Local Hardware\n\nLocal toolchain installed.\n",
     })
 
-    const target = join(dir, "real.md")
-    writeFileSync(target, "secret")
-    rmSync(localPath)
-    symlinkSync(target, localPath)
-    assert.throws(() => resolveLocalMachineRules(configDir, checkoutDir), /symbolic links are not allowed/)
-
     rmSync(localPath)
     mkdirSync(localPath)
     assert.throws(() => resolveLocalMachineRules(configDir, checkoutDir), /must be a regular file/)
+  })
+})
 
-    rmSync(localPath, { recursive: true })
-    symlinkSync(target, configLegacy)
-    assert.throws(() => resolveLocalMachineRules(configDir, checkoutDir), /symbolic links are not allowed/)
+test("resolveLocalMachineRules rejects symlinked local and legacy files", t => {
+  withTempDir(configDir => {
+    const target = join(configDir, "real.md")
+    writeFileSync(target, "secret")
+    for (const name of ["machine-local.md", "machine-rules.md"]) {
+      const link = join(configDir, name)
+      if (!linkFile(target, link)) return t.skip(NO_SYMLINKS)
+      assert.throws(() => resolveLocalMachineRules(configDir), /symbolic links are not allowed/)
+      rmSync(link)
+    }
   })
 })
 

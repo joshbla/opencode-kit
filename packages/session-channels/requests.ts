@@ -9,6 +9,7 @@ import { withKitMetadata } from "@opencode-kit/core/messages"
 import { createMessageID, parseMessageID } from "@opencode-kit/core/runtime"
 import { recordNotice } from "@opencode-kit/core/notice-origin"
 import { ChannelError, type ChannelHost, openChannel, openPeers, type SessionSummary, toChat, topLevel, unconnected } from "./channels.ts"
+import { sameDirectory } from "./directories.ts"
 import { locked } from "./remote.ts"
 import type { Chat } from "./rpc.ts"
 
@@ -164,7 +165,7 @@ export function channelRequests(host: RequestHost, options: {
     const others = await unconnected(host, new Set([self.id, ...connected.map(peer => peer.id)]))
     const hint = ask.hint === undefined ? [] : words(ask.hint)
     const rank = (session: SessionSummary) => [
-      Number(session.id === ask.to), matched(session, hint), Number(session.location.directory === self.location.directory), session.time.updated,
+      Number(session.id === ask.to), matched(session, hint), Number(sameDirectory(session.location.directory, self.location.directory)), session.time.updated,
     ]
     return others.map(session => ({ session, rank: rank(session) }))
       .sort((x, y) => y.rank.map((value, index) => value - x.rank[index]!).find(difference => difference !== 0) ?? 0)
@@ -302,7 +303,7 @@ export function channelRequests(host: RequestHost, options: {
 
   const mine = async (sessionID: string) => {
     try {
-      return (await host.session.get({ sessionID })).location.directory === directory
+      return sameDirectory((await host.session.get({ sessionID })).location.directory, directory)
     } catch {
       return false
     }

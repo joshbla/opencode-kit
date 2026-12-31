@@ -1,5 +1,6 @@
 // Pure Tier 1 unit tests for `@opencode-kit/v2-harness`: zero external binaries, zero live V2 server.
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { createServer, request as httpRequest, type ServerResponse } from "node:http"
@@ -18,6 +19,8 @@ import {
   persistFailureLog,
   redactSecrets,
   resolveV2Binary,
+  sandboxHostEnvironment,
+  signalChild,
   SseParser,
   startMockProvider,
   type SseEvent,
@@ -583,5 +586,34 @@ test("startMockProvider assigns unique IDs and indices to concurrent chunked req
     assert.deepEqual([...indices].sort((a, b) => a - b), [0, 1, 2, 3, 4])
   } finally {
     await provider.close()
+  }
+})
+
+test("sandboxHostEnvironment keeps Windows profile and temporary folders inside the sandbox", () => {
+  const temp = "C:\\Temp\\v2-x"
+  const home = `${temp}\\home`
+  const env = sandboxHostEnvironment({
+    temp, home, managed: false, platform: "win32",
+    env: {
+      Path: "C:\\Tools", SystemRoot: "C:\\Windows", windir: "C:\\Windows", ComSpec: "C:\\Windows\\System32\\cmd.exe", PATHEXT: ".EXE;.CMD",
+      USERPROFILE: "C:\\Users\\alice", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\alice", LocalAppData: "C:\\Users\\alice\\AppData\\Local", SECRET: "x",
+    },
+  })
+  assert.deepEqual(env, {
+    PATH: "C:\\Tools", SYSTEMROOT: "C:\\Windows", WINDIR: "C:\\Windows", COMSPEC: "C:\\Windows\\System32\\cmd.exe", PATHEXT: ".EXE;.CMD",
+    HOME: home, USERPROFILE: home, APPDATA: `${home}\\AppData\\Roaming`, LOCALAPPDATA: `${home}\\AppData\\Local`,
+    TEMP: `${temp}\\tmp`, TMP: `${temp}\\tmp`, TMPDIR: `${temp}\\tmp`, HOMEDRIVE: "", HOMEPATH: "",
+  })
+  assert.deepEqual(sandboxHostEnvironment({ temp: "/t", home: "/t/home", managed: true, platform: "linux", env: { PATH: "/bin", SECRET: "x" } }),
+    { PATH: "/bin", HOME: "/t/home", TMPDIR: "/t/tmp" })
+})
+
+test("signalChild reports whether the process was killed rather than asked to exit", async () => {
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })
+    const exited = once(child, "exit")
+    await once(child, "spawn")
+    assert.equal(signalChild(child, signal), signal === "SIGKILL" || process.platform === "win32")
+    await exited
   }
 })

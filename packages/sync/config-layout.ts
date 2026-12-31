@@ -298,6 +298,39 @@ export function areActionPatternsDisjoint(a: string, b: string): boolean {
   return true
 }
 
+/**
+ * Verifies that ordered permission rules (evaluated last-match-wins) effectively deny every action
+ * matching `denyAction` (for example `docs_*`) across all resources:
+ * 1. At least one rule explicitly matches `denyAction` with `resource === "*"` and `effect === "deny"`.
+ * 2. No subsequent rule after the last such blanket deny can overlap `denyAction` with `effect !== "deny"`.
+ */
+export function isActionPatternDenied(rules: readonly PermissionRule[], denyAction: string): boolean {
+  const canonicalDeny = canonicalPermissionAction(denyAction)
+  let lastDenyIndex = -1
+  for (let index = 0; index < rules.length; index++) {
+    const rule = rules[index]!
+    if (
+      (rule.action === canonicalDeny || rule.rawAction === denyAction) &&
+      rule.resource === "*" &&
+      rule.effect === "deny"
+    ) {
+      lastDenyIndex = index
+    }
+  }
+  if (lastDenyIndex === -1) return false
+  for (let index = lastDenyIndex + 1; index < rules.length; index++) {
+    const rule = rules[index]!
+    if (rule.effect === "deny") continue
+    if (
+      !areActionPatternsDisjoint(canonicalDeny, rule.action) ||
+      !areActionPatternsDisjoint(denyAction, rule.rawAction)
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export type PermissionRule = {
   /** Canonical V2 action name used for equivalence (`task` -> `subagent`, `bash` -> `shell`). */
   readonly action: string

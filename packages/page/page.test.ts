@@ -30,3 +30,21 @@ test("desktop-only pages have no phone, repeats, cancellation hook or credential
   } finally { dispose() }
   assert.equal(sendPage(directory), undefined)
 })
+
+test("default desktop banners fail closed off macOS while injected banners remain usable", async () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" })
+  const directory = process.cwd()
+  const context = {
+    options: { desktopOnly: true, desktop: true }, location: { directory },
+    session: { get: async ({ sessionID }: { sessionID: string }) => ({ title: "Chat", parentID: undefined }) },
+    tool: { transform: async () => {} },
+  } as unknown as Plugin.Context
+  try {
+    await assert.rejects(createPagePlugin().setup(context), /desktop banners are currently supported only on macOS/i)
+    const dispose = await createPagePlugin(async () => assert.fail("unexpected phone request"), async () => {}).setup(context)
+    if (typeof dispose === "function") dispose()
+  } finally {
+    Object.defineProperty(process, "platform", originalPlatform)
+  }
+})

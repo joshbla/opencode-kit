@@ -28,5 +28,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "dependencies": {}
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0"
+  }
 }

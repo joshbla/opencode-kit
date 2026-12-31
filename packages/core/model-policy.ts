@@ -548,7 +548,7 @@ export function buildApiKeyProvider(spec: ApiKeyProviderSpec): ProviderDefinitio
   const providerID = Provider.ID.make(idText)
   const fallbackEffort = defaultApiKeyEffortSettings(pkg)
   const models = spec.models.map((entry): Model.Info => {
-    if (entry === CODEX_LUNA) throw new Error(`${CODEX_LUNA} requires a Codex subscription provider`)
+    if ((typeof entry === "string" ? entry : entry.id) === CODEX_LUNA) throw new Error(`${CODEX_LUNA} requires a Codex subscription provider`)
     if (typeof entry === "string") {
       const { catalog } = modelPolicy(entry)
       if (catalog === undefined) throw new Error(`${entry} has no catalog entry`)

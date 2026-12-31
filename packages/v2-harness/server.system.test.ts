@@ -58,3 +58,27 @@ process.on("SIGTERM", () => srv.close(() => process.exit(0)))
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("stop reports a graceful exit and a forced kill", { skip: process.platform === "win32" }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harness-stop-"))
+  const binary = join(dir, "opencode-cli")
+  await writeFile(binary, `#!${process.execPath}
+if (process.argv.includes("--version")) { console.log("2.7.0"); process.exit(0) }
+if (process.env.PATH.includes("ignore-sigterm")) process.on("SIGTERM", () => {})
+const server = require("node:http").createServer()
+server.listen(0, "127.0.0.1", () => console.log("http://127.0.0.1:" + server.address().port))
+`, "utf8")
+  await chmod(binary, 0o755)
+  const server = await startV2Server({ name: "stub-stop", binaryPath: binary, terminateGraceMs: 200, failureLogDir: dir })
+  try {
+    assert.equal(await server.stop(), true)
+    await server.start()
+    assert.equal(await server.stop({ force: true }), false)
+    server.env.PATH += ":/ignore-sigterm"
+    await server.start()
+    assert.equal(await server.stop(), false)
+  } finally {
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

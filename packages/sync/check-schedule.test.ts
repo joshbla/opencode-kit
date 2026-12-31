@@ -1623,7 +1623,7 @@ test("fleet command builder supports POSIX and PowerShell targets and guards amb
   )
   assert.equal(
     psCmd,
-    "$env:PATH = 'C:\\Users\\alice\\O''Neil\\.local\\bin;C:\\Program Files\\nodejs'; & oc-sync apply --non-interactive --json --dry-run; exit $LASTEXITCODE",
+    "$env:PATH = 'C:\\Users\\alice\\O''Neil\\.local\\bin;C:\\Program Files\\nodejs' + ';' + $env:PATH; & oc-sync.cmd apply --non-interactive --json --dry-run; exit $LASTEXITCODE",
   )
 
   const psTypographicCmd = buildFleetRemoteCommand(
@@ -1633,7 +1633,7 @@ test("fleet command builder supports POSIX and PowerShell targets and guards amb
   assert.ok(!/[\u2018-\u201F]/.test(psTypographicCmd))
   assert.equal(
     psTypographicCmd,
-    "$env:PATH = ('C:\\Users\\alice\\O' + [char]0x2019 + 'Neil;whoami\\bin;C:\\Program Files\\nodejs'); & oc-sync apply --non-interactive --json --dry-run; exit $LASTEXITCODE",
+    "$env:PATH = ('C:\\Users\\alice\\O' + [char]0x2019 + 'Neil;whoami\\bin;C:\\Program Files\\nodejs') + ';' + $env:PATH; & oc-sync.cmd apply --non-interactive --json --dry-run; exit $LASTEXITCODE",
   )
 
   assert.throws(

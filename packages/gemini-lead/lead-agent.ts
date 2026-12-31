@@ -3,14 +3,15 @@
 // Stored under OpenCode's own data directory and passed via `agy acp --add-dir <profile> --agent <name>`,
 // so neither the user's project workspace nor `~/.gemini` (shared with other Antigravity sessions) is modified.
 import { randomUUID } from "node:crypto"
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { agyLocations } from "@opencode-kit/core/agy-locations"
 import type { Launch } from "./chat.ts"
 import { assertSettingsAsk, configShield } from "./config-shield.ts"
+import { isLocked, removeTree, retryLocked, waitSync } from "./file-locks.ts"
 import { newToken } from "./identity.ts"
-import { assertIsolatedConfig, assertNoPersonalShadow, assertNoWorkspaceShadow as assertNoShadow } from "./shadow.ts"
+import { assertIsolatedConfig, assertNoPersonalCustomizations, assertNoWorkspaceShadow as assertNoShadow } from "./shadow.ts"
 
 export const LEAD_AGENT_NAME = "opencode-gemini-lead"
 const WINDOWS_GEMINI_DIR = ".opencode-gemini-lead"
@@ -166,25 +167,32 @@ const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code
 interface ProfileClaim { readonly folder: string; readonly owner: string }
 
 /** Removes the profiles of services that ended without doing so. Those of this process and other live ones stay, and so does
- * anything whose name this file did not generate. */
+ * anything whose name this file did not generate. One that cannot be removed is left for a later launch: it belongs to
+ * another chat, or to none. */
 function sweepProfiles(launches: string): void {
   for (const entry of readdirSync(launches, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
-    const path = join(launches, entry.name)
-    const token = CLAIM_NAME.exec(entry.name)?.[1]
-    if (token !== undefined) {
-      const owners = claimOwners(path)
-      if (owners.length === 0) removeEmptyClaim(path)
-      for (const owner of owners) {
-        const pid = OWNER_NAME.exec(owner)?.[1]
-        if (pid !== undefined && !running(Number(pid))) reclaimProfile(join(launches, token), owner)
-      }
-      continue
+    try { sweepProfile(launches, entry.name) } catch (error) {
+      console.warn(`Gemini lead: could not remove the leftover ${join(launches, entry.name)}: ${String(error)}`)
     }
-    // Versions before the folder was kept per chat named a profile like an owner.
-    const pid = (PENDING_CLAIM_NAME.exec(entry.name) ?? OWNER_NAME.exec(entry.name))?.[1]
-    if (pid !== undefined && !running(Number(pid))) rmSync(path, { recursive: true, force: true })
   }
+}
+
+function sweepProfile(launches: string, name: string): void {
+  const path = join(launches, name)
+  const token = CLAIM_NAME.exec(name)?.[1]
+  if (token !== undefined) {
+    const owners = retryLocked(() => claimOwners(path))
+    if (owners.length === 0) removeEmptyClaim(path)
+    for (const owner of owners) {
+      const pid = OWNER_NAME.exec(owner)?.[1]
+      if (pid !== undefined && !running(Number(pid))) reclaimProfile(join(launches, token), owner)
+    }
+    return
+  }
+  // Versions before the folder was kept per chat named a profile like an owner.
+  const pid = (PENDING_CLAIM_NAME.exec(name) ?? OWNER_NAME.exec(name))?.[1]
+  if (pid !== undefined && !running(Number(pid))) removeTree(path)
 }
 
 function claimOwners(claim: string): string[] {
@@ -198,43 +206,61 @@ function claimOwners(claim: string): string[] {
  * the claim over, and the folder is not touched before that. Returns whether this one did. */
 export function reclaimProfile(folder: string, owner: string): boolean {
   const own = newOwner()
-  try { renameSync(join(`${folder}${CLAIM}`, owner), join(`${folder}${CLAIM}`, own)) } catch (error) {
+  const claimed = (name: string) => join(`${folder}${CLAIM}`, name)
+  try { retryLocked(() => renameSync(claimed(owner), claimed(own))) } catch (error) {
     if (codeOf(error) === "ENOENT") return false
     throw error
   }
-  removeProfile({ folder, owner: own })
+  try { removeProfile({ folder, owner: own }) } catch (error) {
+    // Under this process's name the leftover would look in use for as long as this service runs.
+    try { renameSync(claimed(own), claimed(owner)) } catch { /* The owner is already gone, or locked as well. */ }
+    throw error
+  }
   return true
 }
 
 /** The claim goes last, so nobody can take over a folder that is still being removed. */
 function removeProfile({ folder, owner }: ProfileClaim): void {
-  rmSync(folder, { recursive: true, force: true })
-  rmSync(join(`${folder}${CLAIM}`, owner), { recursive: true, force: true })
+  removeTree(folder)
+  removeTree(join(`${folder}${CLAIM}`, owner))
   removeEmptyClaim(`${folder}${CLAIM}`)
 }
 
 /** Leaves a claim that another launch has taken meanwhile. */
 function removeEmptyClaim(claim: string): void {
-  try { rmdirSync(claim) } catch (error) {
+  try { retryLocked(() => rmdirSync(claim)) } catch (error) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(String(codeOf(error)))) throw error
   }
 }
 
-/** Takes the folder for one launch; undefined if another one has it. The claim appears with its owner or not at all. */
-function claimProfile(folder: string): ProfileClaim | undefined {
+const CLAIM_WAITS_MS = [20, 60, 150] as const
+
+/** Takes the folder for one launch; undefined if another one has it. The claim appears with its owner or not at all.
+ * `rename` is replaced only in tests. */
+export function claimProfile(folder: string, rename: (from: string, to: string) => void = renameSync): ProfileClaim | undefined {
   const owner = newOwner()
   const pending = `${folder}.${owner}.tmp`
   mkdirSync(pending, { mode: 0o700 })
   try {
     writeFileSync(join(pending, owner), "", { mode: 0o600 })
-    renameSync(pending, `${folder}${CLAIM}`)
-    return { folder, owner }
-  } catch (error) {
-    // Windows says EPERM where the others say that the directory is not empty.
-    if (!["ENOTEMPTY", "EEXIST", "ENOTDIR", "EPERM"].includes(String(codeOf(error)))) throw error
-    return undefined
+    for (let attempt = 0; ; attempt++) {
+      try {
+        rename(pending, `${folder}${CLAIM}`)
+        return { folder, owner }
+      } catch (error) {
+        if (["ENOTEMPTY", "EEXIST", "ENOTDIR"].includes(String(codeOf(error)))) return undefined
+        if (!isLocked(error)) throw error
+        // Windows says EPERM where the others say that the directory is not empty, but also while something has `pending` open.
+        if (existsSync(`${folder}${CLAIM}`)) return undefined
+        if (attempt === CLAIM_WAITS_MS.length) {
+          if (codeOf(error) === "EPERM") return undefined
+          throw error
+        }
+        waitSync(CLAIM_WAITS_MS[attempt])
+      }
+    }
   } finally {
-    rmSync(pending, { recursive: true, force: true })
+    try { removeTree(pending) } catch (error) { console.warn(`Gemini lead: could not remove ${pending}: ${String(error)}`) }
   }
 }
 
@@ -244,7 +270,7 @@ function claimProfile(folder: string): ProfileClaim | undefined {
  * the cache. The folder is written from scratch, so nothing left in it since an earlier launch reaches agy. The agent's name
  * stays the same, in case a saved conversation remembers it.
  * macOS hides personal customizations with a sandbox. Windows selects a separate configuration root.
- * On other platforms, refuse personal MCP servers and conflicting agent definitions. */
+ * Elsewhere nothing can hide them, so any that could reach agy refuse the launch. */
 export function productionLaunch(
   directory: string,
   options: { readonly home?: string; readonly platform?: NodeJS.Platform; readonly env?: NodeJS.ProcessEnv; readonly agyCommand?: string; readonly profile?: string } = {},
@@ -267,7 +293,7 @@ export function productionLaunch(
     assertSettingsAsk(home, WINDOWS_GEMINI_DIR)
   } else {
     assertSettingsAsk(home)
-    if (launcher === undefined) assertNoPersonalShadow(home, LEAD_AGENT_NAME)
+    if (launcher === undefined) assertNoPersonalCustomizations(home, LEAD_AGENT_NAME)
   }
   const command = options.agyCommand ?? agyLocations(home, platform, env).agy
   mkdirSync(launches, { recursive: true, mode: 0o700 })
@@ -279,10 +305,10 @@ export function productionLaunch(
   const profileDirectory = held.folder
   let prepared: PreparedLeadProfile
   try {
-    rmSync(profileDirectory, { recursive: true, force: true })
+    removeTree(profileDirectory)
     prepared = prepareLeadAgentProfile({ profileDirectory, agentName: LEAD_AGENT_NAME, tools: windows ? WINDOWS_TOOLS : LEAD_BUILTIN_TOOLS })
   } catch (error) {
-    removeProfile(held)
+    try { removeProfile(held) } catch (failure) { console.warn(`Gemini lead: could not remove ${profileDirectory}: ${String(failure)}`) }
     throw error
   }
   let disposed = false

@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve, sep } from "node:path"
+import { posix, win32 } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import { extractEditedPaths, registerEditExtractor } from "@opencode-kit/core/capabilities"
@@ -59,14 +59,20 @@ export function runEdits(messages: History, prompt: string, directory: string): 
   return shownPaths(paths, directory)
 }
 
-/** Unique paths as reported: relative inside the child's directory, absolute elsewhere. */
-export function shownPaths(paths: readonly string[], directory: string): string[] {
-  return [...new Set(paths.map(path => {
+/** Unique paths as reported: relative inside the child's directory, absolute elsewhere. Windows ignores case, so there the
+ * first spelling stands for all of them. */
+export function shownPaths(paths: readonly string[], directory: string, platform: NodeJS.Platform = process.platform): string[] {
+  const { isAbsolute, relative, resolve, sep } = platform === "win32" ? win32 : posix
+  const unique = new Map<string, string>()
+  for (const path of paths) {
     const absolute = resolve(directory, path)
     const inside = relative(directory, absolute)
-    const shown = inside !== "" && !inside.startsWith("..") && !isAbsolute(inside) ? inside : absolute
-    return shown.split(sep).join("/")
-  }))]
+    const outside = inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)
+    const shown = (outside ? absolute : inside).split(sep).join("/")
+    const key = platform === "win32" ? shown.toLowerCase() : shown
+    if (!unique.has(key)) unique.set(key, shown)
+  }
+  return [...unique.values()]
 }
 
 export function withEdits(content: string, paths: readonly string[]): string {

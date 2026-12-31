@@ -635,6 +635,7 @@ export async function runOcSyncCli(
       noGit: command.noGit,
       skipModelCheck: command.skipModelCheck,
       binDir: command.binDir,
+      env: defaults?.env,
       bootstrapNpmInstalled: defaults?.bootstrapNpmInstalled,
       bootstrapLockfileHash: defaults?.bootstrapLockfileHash,
     })
@@ -806,6 +807,8 @@ export async function runOcSyncCli(
           normalizeCheckoutPaths: command.normalizeCheckoutPaths,
           parity: site.parity,
           pluginPaths: site.pluginPaths,
+          toolkitDir: site.toolkitDir,
+          checkoutDir: command.checkoutDir,
         },
       )
       io.stdout(command.json ? `${JSON.stringify(report, null, 2)}\n` : formatParityText(report))
@@ -863,6 +866,7 @@ export async function runOcSyncCli(
         noGit: command.noGit,
         skipModelCheck: command.skipModelCheck,
         binDir: command.binDir,
+        env: defaults?.env,
         bootstrapNpmInstalled: defaults?.bootstrapNpmInstalled,
         bootstrapLockfileHash: defaults?.bootstrapLockfileHash,
       })

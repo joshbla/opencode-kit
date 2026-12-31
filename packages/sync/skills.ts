@@ -3,6 +3,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import {
+  chmodSync,
   copyFileSync,
   lstatSync,
   mkdirSync,
@@ -10,7 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
-  renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -20,6 +21,7 @@ import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { resolveXdgPaths } from "@opencode-kit/core/runtime"
 import { resolveSupportedPlatform, type SupportedPlatform } from "./cli-shims.ts"
+import { renameWithRetrySync, sameHostPath } from "./state.ts"
 
 export const MANAGED_SKILL_MARKER = ".opencode-skill-managed.json"
 export const SKILL_MANAGED_BY = "oc-sync"
@@ -214,6 +216,20 @@ export interface HashDirectoryOptions {
   readonly ignoreNames?: ReadonlySet<string>
 }
 
+const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+/** Normalizes CRLF to LF for valid UTF-8 text files so hashes match across git autocrlf checkouts; binary files stay raw. */
+function normalizeBytesForHash(bytes: Buffer): Buffer {
+  if (bytes.includes(0)) return bytes
+  try {
+    const decoded = UTF8_STRICT_DECODER.decode(bytes)
+    if (!decoded.includes("\r\n")) return bytes
+    return Buffer.from(decoded.replaceAll("\r\n", "\n"), "utf8")
+  } catch {
+    return bytes
+  }
+}
+
 export function hashDirectory(dirPath: string, options: HashDirectoryOptions = {}): string {
   assertAbsolutePath(dirPath, "dirPath")
   const rootStat = lstatSync(dirPath, { throwIfNoEntry: false })
@@ -239,7 +255,7 @@ export function hashDirectory(dirPath: string, options: HashDirectoryOptions = {
         hash.update(`dir\0${entryRel}\n`)
         walk(entryAbs, entryRel)
       } else if (st.isFile()) {
-        const bytes = readFileSync(entryAbs)
+        const bytes = normalizeBytesForHash(readFileSync(entryAbs))
         hash.update(`file\0${entryRel}\0${bytes.length}\0`)
         hash.update(bytes)
         hash.update("\n")
@@ -253,21 +269,10 @@ export function hashDirectory(dirPath: string, options: HashDirectoryOptions = {
   return hash.digest("hex")
 }
 
-function sameResolvedPath(a: string, b: string): boolean {
-  const resolvedA = resolve(a)
-  const resolvedB = resolve(b)
-  if (resolvedA === resolvedB) return true
-  try {
-    return realpathSync(resolvedA) === realpathSync(resolvedB)
-  } catch {
-    return false
-  }
-}
-
 /** Canonicalizes the longest existing part of a directory path, so a deleted folder can still be compared. */
 function canonicalizeMissingDir(dir: string): string {
   try {
-    return realpathSync(dir)
+    return realpathSync.native(dir)
   } catch {
     const parent = dirname(dir)
     return parent === dir ? dir : join(canonicalizeMissingDir(parent), basename(dir))
@@ -348,20 +353,68 @@ function readManagedMarker(destDir: string, legacyManagedBy: readonly string[] =
   }
 }
 
+/** Makes a verified managed directory tree writable so read-only files can be cleaned up on Windows/POSIX. */
+function makeTreeWritable(targetPath: string): void {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false })
+  if (st === undefined || st.isSymbolicLink()) return
+  if (st.isDirectory()) {
+    try {
+      chmodSync(targetPath, 0o700)
+    } catch {
+      // Best-effort before descending.
+    }
+    for (const entry of readdirSync(targetPath)) {
+      makeTreeWritable(join(targetPath, entry))
+    }
+    return
+  }
+  try {
+    chmodSync(targetPath, 0o600)
+  } catch {
+    // Best-effort.
+  }
+}
+
+/** Removes a symlink or Windows NTFS junction itself without touching its target. */
+function removeLinkPath(targetPath: string): void {
+  if (process.platform === "win32") {
+    try {
+      rmdirSync(targetPath)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (code !== "ENOTDIR" && code !== "EINVAL") throw error
+    }
+  }
+  unlinkSync(targetPath)
+}
+
+/** Removes a verified managed directory copy, clearing read-only attributes if needed. */
+function removeManagedDirectory(targetPath: string): void {
+  try {
+    rmSync(targetPath, { recursive: true, force: true })
+  } catch (error) {
+    const code = errorCode(error)
+    if (code !== "EPERM" && code !== "EACCES") throw error
+    makeTreeWritable(targetPath)
+    rmSync(targetPath, { recursive: true, force: true })
+  }
+}
+
 /** Removes a link itself, never what it points to, or a whole directory. */
 function removeLinkOrDirectory(path: string): void {
   const st = lstatSync(path, { throwIfNoEntry: false })
   if (st === undefined) return
-  if (st.isSymbolicLink()) unlinkSync(path)
-  else rmSync(path, { recursive: true, force: true })
+  if (st.isSymbolicLink()) removeLinkPath(path)
+  else removeManagedDirectory(path)
 }
 
 function swapIntoPlace(stagedPath: string, destPath: string, backupPath: string): void {
-  renameSync(destPath, backupPath)
+  renameWithRetrySync(destPath, backupPath)
   try {
-    renameSync(stagedPath, destPath)
+    renameWithRetrySync(stagedPath, destPath)
   } catch (swapError) {
-    renameSync(backupPath, destPath)
+    renameWithRetrySync(backupPath, destPath)
     throw swapError
   }
   removeLinkOrDirectory(backupPath)
@@ -379,7 +432,7 @@ function replaceWithLink(
   try {
     createLink(stagedPath)
     if (process.platform !== "win32" && lstatSync(destPath).isSymbolicLink()) {
-      renameSync(stagedPath, destPath)
+      renameWithRetrySync(stagedPath, destPath)
     } else {
       // Windows cannot rename over a junction, and no platform can rename a link over a directory.
       swapIntoPlace(stagedPath, destPath, join(skillsDir, `.${skillName}.prev.${suffix}`))
@@ -418,10 +471,10 @@ function writeManagedCopy(
     if (replacingExisting) {
       swapIntoPlace(stagedPath, destPath, backupPath)
     } else {
-      renameSync(stagedPath, destPath)
+      renameWithRetrySync(stagedPath, destPath)
     }
   } catch (error) {
-    rmSync(stagedPath, { recursive: true, force: true })
+    removeManagedDirectory(stagedPath)
     throw error
   }
 }
@@ -497,7 +550,7 @@ function inspectSkillDestination(
       return { kind: "conflict", reason: `${destPath} is an unreadable symlink.` }
     }
     const resolvedTarget = resolve(dirname(destPath), rawTarget)
-    if (sameResolvedPath(resolvedTarget, expectedSourceDir)) {
+    if (sameHostPath(resolvedTarget, expectedSourceDir, platform)) {
       return { kind: "link-match", mode: platform === "win32" ? "junction" : "symlink" }
     }
     if (matchesLegacySkillSource(resolvedTarget, skillName, legacySourceDirs, platform)) {
@@ -517,7 +570,7 @@ function inspectSkillDestination(
   if (marker === undefined) {
     return { kind: "conflict", reason: `${destPath} is an unmanaged directory (missing valid ${MANAGED_SKILL_MARKER}).` }
   }
-  const fromCurrentSource = sameResolvedPath(marker.sourceDir, expectedSourceDir)
+  const fromCurrentSource = sameHostPath(marker.sourceDir, expectedSourceDir, platform)
   if (
     marker.skill !== skillName ||
     (!fromCurrentSource && !matchesLegacySkillSource(marker.sourceDir, skillName, legacySourceDirs, platform))
@@ -951,7 +1004,7 @@ export function uninstallSkills(options: Omit<SkillsSyncOptions, "createJunction
     }
 
     if (state.kind === "link-match" || state.kind === "legacy-link") {
-      unlinkSync(destPath)
+      removeLinkPath(destPath)
       entries.push({
         name,
         status: "removed",
@@ -963,7 +1016,7 @@ export function uninstallSkills(options: Omit<SkillsSyncOptions, "createJunction
     }
 
     // copy-clean or legacy-copy
-    rmSync(destPath, { recursive: true, force: false })
+    removeManagedDirectory(destPath)
     entries.push({
       name,
       status: "removed",

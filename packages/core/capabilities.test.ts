@@ -479,3 +479,10 @@ export type ExistingContracts = [
   Fits<import("./harness-runtime.ts").HarnessRuntime, peers.HarnessRuntime>,
   Fits<peers.HarnessCompactionObserver, import("./harness-runtime.ts").HarnessCompactionObserver>,
 ]
+
+test("directory keys ignore case and separators on Windows only", () => {
+  assert.equal(peers.directoryKey("C:\\Repo\\App", "win32"), peers.directoryKey("c:/repo/app/", "win32"))
+  assert.notEqual(peers.directoryKey("C:\\Repo", "win32"), peers.directoryKey("D:\\Repo", "win32"))
+  assert.notEqual(peers.directoryKey("/Repo", "linux"), peers.directoryKey("/repo", "linux"))
+  assert.equal(peers.directoryKey("/repo/", "linux"), "/repo")
+})

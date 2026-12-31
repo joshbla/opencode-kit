@@ -212,6 +212,7 @@ test("Codex Luna opts into subscription defaults without Astra speed or effort o
   assert.equal(cachePolicy({ providerID: "openai-api", id: CODEX_LUNA }), unlisted)
   assert.throws(() => buildCodexProvider({ ...spec, models: [OPENROUTER_LUNA] }), /Unsupported Codex model/)
   const metered = { id: "custom", name: "Custom", apiKey: "dummy", models: [CODEX_LUNA] }
+  assert.throws(() => buildApiKeyProvider({ ...metered, models: [{ id: CODEX_LUNA }], package: "@opencode/ai/providers/openai" }), /requires a Codex subscription/)
   assert.throws(() => buildOpenRouterProvider(metered), /requires a Codex subscription/)
   assert.throws(() => buildApiKeyProvider({ ...metered, package: "@opencode/ai/providers/openai" }), /requires a Codex subscription/)
 })

@@ -15,6 +15,10 @@
 import { closeSync, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync } from "node:fs"
 import { userInfo } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { PERSONAL_DISCOVERY } from "./config-shield.ts"
+import { isToken } from "./identity.ts"
+import { belowHome } from "./platform-paths.ts"
+import { SERVER_NAME_PREFIX } from "./tool-server.ts"
 
 const CUSTOMIZATION_DIRS = [".agents", ".agent", "_agents", "_agent"] as const
 const MAX_MANIFEST_BYTES = 256 * 1024
@@ -24,6 +28,8 @@ const MAX_MANIFEST_DEPTH = 16
 const MAX_MANIFESTS = 64
 const MAX_DIR_ENTRIES = 1000
 const MAX_VISITED_PATHS = 2000
+/** What gives agy instructions or skills inside its `config` folder or a plugin. */
+const INSTRUCTIONS = ["AGENTS.md", "GEMINI.md", "rules", "skills"] as const
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const objects = (value: unknown) => Array.isArray(value) ? value.filter(isObject) : []
@@ -36,7 +42,7 @@ function isWithin(boundary: string, candidate: string): boolean {
 
 /** The parser's own message quotes the file, which can hold credentials. */
 function parseJson(text: string, path: string, risk: string): unknown {
-  try { return JSON.parse(text) } catch {
+  try { return JSON.parse(text.replace(/^\uFEFF/, "")) } catch {
     throw new Error(`${path} cannot be read (not valid JSON), so it may ${risk}; refusing to launch Gemini lead`)
   }
 }
@@ -130,6 +136,8 @@ class Search {
   private readonly agentName: string
   /** Set only for the trusted personal-config scan; workspace scans never hold or accept home scope. */
   private readonly personalHome: string | undefined
+  /** Whether personal hooks, instructions and skills refuse the launch, as where nothing can hide them from agy. */
+  private readonly unshielded: boolean
   private readonly mentions: RegExp
   private readonly manifests = new Set<string>()
   private readonly visitedFiles = new Set<string>()
@@ -137,9 +145,10 @@ class Search {
   private readonly visitedPlugins = new Set<string>()
   private visited = 0
 
-  constructor(agentName: string, personalHome?: string) {
+  constructor(agentName: string, personalHome?: string, unshielded = false) {
     this.agentName = agentName
     this.personalHome = personalHome
+    this.unshielded = unshielded
     this.mentions = new RegExp(`(?<![\\w-])${agentName.replace(/[^\w-]/g, "\\$&")}(?![\\w-])`, "i")
   }
 
@@ -265,10 +274,10 @@ class Search {
     throw new Error(`${path} gives Antigravity MCP servers of its own (${names.join(", ")}), which it can start whatever OpenCode's switches say, even if disabled there; refusing to launch Gemini lead`)
   }
 
-  /** The hooks a project's file defines, native or portable, whether or not it disables them. The user's own are not a
-   * project's doing: the config shield hides them where it exists. */
+  /** The hooks a project's file defines, native or portable, whether or not it disables them. The user's own count only where
+   * no config shield hides them. */
   private hooks(path: string, boundary: string) {
-    if (this.personalHome !== undefined) return
+    if (this.personalHome !== undefined && !this.unshielded) return
     const inspected = this.inspect(path, boundary)
     if (inspected.kind !== "file") return
     const { text } = readBounded(inspected.realPath, MAX_MANIFEST_BYTES, MAX_MANIFEST_BYTES, path)
@@ -281,7 +290,40 @@ class Search {
     throw new Error(`${path} gives Antigravity hooks (${names.join(", ")}), commands it can run without OpenCode's permission rules; refusing to launch Gemini lead`)
   }
 
+  /** Refuses a file with content or a folder with entries: agy would load it, and nothing here could hide it. agy makes empty
+   * ones by itself. Only its `mcp` folder may hold `ownEndpoints`: the real folders it keeps for this plugin's own servers. */
+  private refuseContent(path: string, boundary: string, ownEndpoints = false) {
+    const inspected = this.inspect(path, boundary)
+    if (inspected.kind === "missing") return
+    if (inspected.kind === "file") {
+      if (lstatSync(inspected.realPath).size === 0) return
+    } else {
+      const isOwn = (name: string) => {
+        if (!ownEndpoints || !name.startsWith(SERVER_NAME_PREFIX) || !isToken(name.slice(SERVER_NAME_PREFIX.length))) return false
+        const info = lstatSync(join(inspected.realPath, name), { throwIfNoEntry: false })
+        return info !== undefined && info.isDirectory() && !info.isSymbolicLink()
+      }
+      if (listDirBounded(inspected.realPath, path).every(isOwn)) return
+    }
+    throw new Error(`${path} holds personal Antigravity customizations, which cannot be hidden from the lead on this platform; move it out of ~/.gemini, or empty it, to use Gemini lead. Refusing to launch Gemini lead`)
+  }
+
+  private instructions(directory: string, boundary: string) {
+    if (this.unshielded) for (const name of INSTRUCTIONS) this.refuseContent(join(directory, name), boundary)
+  }
+
+  /** Everything the config shield hides on macOS, below the user's `.gemini` folder. */
+  unshieldedPersonal(gemini: string, boundary: string) {
+    const config = join(gemini, "config")
+    this.customizations(config, [config], boundary)
+    this.instructions(config, boundary)
+    this.hooks(join(gemini, "antigravity-cli", "hooks.json"), boundary)
+    for (const name of [...PERSONAL_DISCOVERY, "antigravity-cli/plugin_data"]) this.refuseContent(join(gemini, name), boundary)
+    this.refuseContent(join(gemini, "antigravity-cli", "mcp"), boundary, true)
+  }
+
   private pluginParts(directory: string, boundary: string) {
+    this.instructions(directory, boundary)
     for (const name of ["mcp_config.json", "mcp.json"]) this.mcpServers(join(directory, name), boundary)
     // The second is where a portable plugin keeps what is only for Antigravity.
     for (const name of ["hooks.json", "com.google.antigravity/hooks.json"]) this.hooks(join(directory, name), boundary)
@@ -306,9 +348,10 @@ class Search {
   private targets(rawPath: unknown, bases: readonly string[], boundary: string, origin: string): string[] {
     if (rawPath === undefined || rawPath === "") return []
     if (typeof rawPath !== "string" || rawPath.includes("\0")) this.external(origin, `malformed path ${JSON.stringify(rawPath)}`)
-    if (rawPath === "~" || rawPath.startsWith("~/")) {
+    const homePath = belowHome(rawPath)
+    if (homePath !== undefined) {
       if (this.personalHome === undefined) this.external(origin, rawPath)
-      const resolved = resolve(this.personalHome, rawPath === "~" ? "" : rawPath.slice(2))
+      const resolved = resolve(this.personalHome, homePath)
       if (!isWithin(boundary, resolved)) this.external(origin, `${rawPath} escapes ${boundary}`)
       return [resolved]
     }
@@ -350,7 +393,7 @@ class Search {
     for (const entry of objects(content.entries)) for (const target of this.targets(entry.path, normalizedBases, boundary, path)) {
       visit(target)
       for (const item of strings(entry.include_only)) {
-        if (item === "" || item === "~" || item.startsWith("~/") || isAbsolute(item) || item.includes("\0")) {
+        if (item === "" || belowHome(item) !== undefined || isAbsolute(item) || item.includes("\0")) {
           this.external(path, `include_only entry ${JSON.stringify(item)}`)
         }
         for (const nested of [item, `${item}.md`]) {
@@ -416,7 +459,7 @@ class Search {
     for (const user of new Set([process.env.USER, userInfo().username])) {
       if (user === undefined) continue
       const expanded = content.personal_customization_dir.replaceAll("{user}", user)
-      if (expanded === "~" || expanded.startsWith("~/") || isAbsolute(expanded) || expanded.includes("\0")) {
+      if (belowHome(expanded) !== undefined || isAbsolute(expanded) || expanded.includes("\0")) {
         this.external(path, `personal_customization_dir ${JSON.stringify(expanded)}`)
       }
       const resolved = resolve(root, expanded)
@@ -432,11 +475,18 @@ export function assertNoWorkspaceShadow(directory: string, agentName: string): v
   new Search(agentName).workspace(directory)
 }
 
-/** Checks the user's own customizations, which agy loads for every workspace. Only reads them, bounded to `home`. */
+/** Checks the user's own agents and MCP servers, which agy loads for every workspace. Only reads them, bounded to `home`. */
 export function assertNoPersonalShadow(home: string, agentName: string): void {
   const canonicalHome = canonicalizePrefix(home)
   const folder = join(canonicalHome, ".gemini", "config")
   new Search(agentName, canonicalHome).customizations(folder, [folder], canonicalHome)
+}
+
+/** For platforms without a config shield: also refuses the user's own hooks, instructions, skills and plugin data, which agy
+ * would load beside what OpenCode gives it. Only reads them, bounded to `home`. */
+export function assertNoPersonalCustomizations(home: string, agentName: string): void {
+  const canonicalHome = canonicalizePrefix(home)
+  new Search(agentName, canonicalHome, true).unshieldedPersonal(join(canonicalHome, ".gemini"), canonicalHome)
 }
 
 /** A private ACP configuration must be free of hooks as well as competing servers and agents. */

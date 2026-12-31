@@ -158,7 +158,7 @@ export function assertSettingsAsk(home: string, geminiDir = ".gemini"): void {
   if (!existsSync(path)) return
   const refuse = (why: string) => new Error(`${path} ${why}, so Antigravity could act without OpenCode's permission rules; refusing to launch Gemini lead`)
   let settings: unknown
-  try { settings = JSON.parse(readFileSync(path, "utf8")) } catch { throw refuse("cannot be read as JSON") }
+  try { settings = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")) } catch { throw refuse("cannot be read as JSON") }
   if (!isObject(settings)) throw refuse("does not hold settings")
   const { permissions, toolPermission, allowNonWorkspaceAccess } = settings
   if (toolPermission !== undefined && toolPermission !== "request-review" && toolPermission !== "strict") throw refuse("sets a toolPermission other than request-review or strict")

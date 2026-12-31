@@ -2,7 +2,7 @@
 // used by `packages/sync/apply.ts`, `packages/sync/doctor.ts`, `packages/sync/init.ts`, and `scripts/instructions.ts`.
 
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import type { MachineInventory } from "@opencode-kit/core/inventory"
 import {
@@ -22,9 +22,11 @@ import {
   atomicWriteFile,
   createPrivateBackup,
   emptySyncState,
+  isInsideOrEqual,
   machineManifestPath,
   readSafeTextFile,
   readSyncState,
+  sameHostPath,
   sha256SafeFile,
   sha256Text,
   writeSyncState,
@@ -110,21 +112,15 @@ function isRegularFile(filePath: string): boolean {
   return st !== undefined && !st.isSymbolicLink() && st.isFile()
 }
 
-function isInsideOrEqual(parentDir: string, candidatePath: string): boolean {
-  const rel = relative(parentDir, candidatePath)
-  if (rel === "") return true
-  return !rel.startsWith("..") && !isAbsolute(rel)
-}
-
 function isInsideSecretsDir(candidatePath: string, configDir: string): boolean {
   const lexicalSecrets = resolve(configDir, "secrets")
   const resolvedCandidate = resolve(candidatePath)
   if (isInsideOrEqual(lexicalSecrets, resolvedCandidate)) return true
   try {
-    const realSecrets = existsSync(lexicalSecrets) ? realpathSync(lexicalSecrets) : lexicalSecrets
+    const realSecrets = existsSync(lexicalSecrets) ? realpathSync.native(lexicalSecrets) : lexicalSecrets
     if (isInsideOrEqual(realSecrets, resolvedCandidate)) return true
     if (existsSync(resolvedCandidate)) {
-      const realCandidate = realpathSync(resolvedCandidate)
+      const realCandidate = realpathSync.native(resolvedCandidate)
       if (isInsideOrEqual(lexicalSecrets, realCandidate) || isInsideOrEqual(realSecrets, realCandidate)) {
         return true
       }
@@ -363,14 +359,21 @@ export function instructionReceiptMatches(
       return false
     }
   }
+  const machineSourceMatches =
+    receipt.machineSource === build.machineSource ||
+    (typeof receipt.machineSource === "string" &&
+      typeof build.machineSource === "string" &&
+      sameHostPath(receipt.machineSource, build.machineSource))
+  const liveMatches =
+    typeof receipt.live === "string" && sameHostPath(receipt.live, agentsInstructionsPath(configDir))
   return (
     receipt.installedSHA256 === build.installedSHA256 &&
     receipt.sharedSHA256 === build.sharedSHA256 &&
     receipt.machineSHA256 === build.machineSHA256 &&
-    receipt.machineSource === build.machineSource &&
+    machineSourceMatches &&
     receipt.machineRulesMode === build.machineRulesMode &&
     receipt.legacyMode === build.legacyMode &&
-    receipt.live === agentsInstructionsPath(configDir) &&
+    liveMatches &&
     Array.isArray(receipt.sources) &&
     isDeepStrictEqual(receipt.sources, build.sources) &&
     isDeepStrictEqual(receipt.bytes, build.bytes)

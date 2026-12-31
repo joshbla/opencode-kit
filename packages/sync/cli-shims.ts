@@ -14,7 +14,6 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
-  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -22,7 +21,7 @@ import {
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
 import type { SiteStockLauncher } from "./site.ts"
-import { quotePowerShellLiteral } from "./state.ts"
+import { quotePowerShellLiteral, renameWithRetrySync, sameHostPath } from "./state.ts"
 
 export type SupportedPlatform = "darwin" | "linux" | "win32"
 
@@ -299,7 +298,7 @@ export function isBinDirOnPath(
   let targetReal: string | undefined
   if (platform === process.platform) {
     try {
-      targetReal = normalizePathEntry(realpathSync(binDir), platform)
+      targetReal = normalizePathEntry(realpathSync.native(binDir), platform)
     } catch {
       targetReal = undefined
     }
@@ -315,7 +314,7 @@ export function isBinDirOnPath(
     }
     if (platform === process.platform && targetReal !== undefined) {
       try {
-        const entryReal = normalizePathEntry(realpathSync(part.trim().replace(/^"(.*)"$/, "$1")), platform)
+        const entryReal = normalizePathEntry(realpathSync.native(part.trim().replace(/^"(.*)"$/, "$1")), platform)
         if (entryReal === targetReal) {
           onPath = true
           break
@@ -332,7 +331,7 @@ export function isBinDirOnPath(
 
   const hint =
     platform === "win32"
-      ? `Add ${binDir} to your user PATH (PowerShell: [Environment]::SetEnvironmentVariable('Path', $env:Path + ';' + ${quotePowerShellLiteral(binDir)}, 'User'), then open a new terminal).`
+      ? `Add ${binDir} to your user PATH (PowerShell: $p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', $(if ($p) { "$p;" } else { '' }) + ${quotePowerShellLiteral(binDir)}, 'User'), then open a new terminal).`
       : `Add ${binDir} to PATH in your shell profile (for example: export PATH=${quotePosix(binDir)}:"$PATH").`
   return { onPath: false, binDir, platform, hint }
 }
@@ -471,17 +470,6 @@ export function hasShimOwnershipMarker(
   return content.split(/\r?\n/).some((line) => accepted.has(line))
 }
 
-function sameResolvedPath(a: string, b: string): boolean {
-  const resolvedA = resolve(a)
-  const resolvedB = resolve(b)
-  if (resolvedA === resolvedB) return true
-  try {
-    return realpathSync(resolvedA) === realpathSync(resolvedB)
-  } catch {
-    return false
-  }
-}
-
 type ExistingTargetInspection =
   | { readonly kind: "absent" }
   | { readonly kind: "managed"; readonly content: string; readonly executable: boolean }
@@ -516,6 +504,7 @@ function inspectShimTarget(
   checkoutDir: string,
   stockLauncher: SiteStockLauncher | undefined,
   legacyMarkerPrefixes: readonly string[] | undefined,
+  platform: SupportedPlatform,
 ): ExistingTargetInspection {
   const st = lstatSync(filePath, { throwIfNoEntry: false })
   if (st === undefined) {
@@ -530,7 +519,7 @@ function inspectShimTarget(
       return { kind: "conflict", reason: `${filePath} is an unreadable symlink.` }
     }
     const resolvedTarget = resolve(dirname(filePath), rawTarget)
-    if (sameResolvedPath(resolvedTarget, expectedScriptPath)) {
+    if (sameHostPath(resolvedTarget, expectedScriptPath, platform)) {
       return { kind: "legacy-symlink", linkTarget: resolvedTarget }
     }
     return {
@@ -592,7 +581,7 @@ function writeShimAtomically(filePath: string, content: string, mode: number, ta
     if (process.platform !== "win32" && targetPlatform !== "win32") {
       chmodSync(tmpPath, mode)
     }
-    renameSync(tmpPath, filePath)
+    renameWithRetrySync(tmpPath, filePath)
   } catch (error) {
     rmSync(tmpPath, { force: true })
     throw error
@@ -697,6 +686,7 @@ export function installCliShims(options: CliShimsOptions): CliShimsInstallResult
           options.checkoutDir,
           options.stockLauncher,
           options.legacyMarkerPrefixes,
+          platform,
         ),
       }
     })
@@ -840,6 +830,7 @@ export function checkCliShims(options: CliShimsOptions): CliShimsCheckResult {
           options.checkoutDir,
           options.stockLauncher,
           options.legacyMarkerPrefixes,
+          platform,
         ),
       }
     })
@@ -973,6 +964,7 @@ export function uninstallCliShims(options: CliShimsOptions): CliShimsUninstallRe
           options.checkoutDir,
           options.stockLauncher,
           options.legacyMarkerPrefixes,
+          platform,
         ),
       }
     })

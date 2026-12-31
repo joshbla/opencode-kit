@@ -764,9 +764,11 @@ const surfaceLine = (note: Note) => `- [${note.id}] (${note.scope}, ${note.impac
 
 /** The report with the logged items inserted before its closing tag, as subagent-edits does. */
 export function withLogged(content: string, lines: readonly string[]): string {
-  const closing = content.startsWith('<background-result kind="subagent" ') ? "\n</background-result>" : "\n</subagent>"
-  if (lines.length === 0 || content.includes(reportHeading) || !content.endsWith(closing)) return content
-  return `${content.slice(0, -closing.length)}\n\n${reportHeading}\n${lines.map(line => `  ${line}`).join("\n")}${closing}`
+  const closingTag = content.startsWith('<background-result kind="subagent" ') ? "</background-result>" : "</subagent>"
+  const match = /(\r?\n)(<\/background-result>|<\/subagent>)$/.exec(content)
+  if (lines.length === 0 || content.includes(reportHeading) || match === null || match[2] !== closingTag) return content
+  const lineEnding = match[1]
+  return `${content.slice(0, match.index)}${lineEnding}${lineEnding}${reportHeading}${lineEnding}${lines.map(line => `  ${line}`).join(lineEnding)}${lineEnding}${closingTag}`
 }
 
 // ---- Run bookkeeping shared by every location instance in the service process ----

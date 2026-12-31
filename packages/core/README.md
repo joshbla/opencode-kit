@@ -17,8 +17,8 @@ import { formatDuration } from "@opencode-kit/core/runtime"
 | `./capabilities` | Optional registry through which plugins offer each other features such as paging, completion guards, compaction and report details, without importing one another. |
 | `./provider-capabilities` | How a provider differs from an ordinary model route: compaction, orchestration, usage reporting and cache behavior. |
 | `./model-policy` | Model table with context windows, compaction points and prompt-cache timings, plus provider definition builders. |
-| `./runtime` | Message IDs, context-token counting, duration formatting and OpenCode's config, data and state paths. Also re-exports `./service-http` and `./ffmpeg`. |
-| `./stock-app` | Locates the stock macOS OpenCode app, reads a CLI's version and builds an environment without inherited OpenCode overrides. |
+| `./runtime` | Message IDs, context-token counting, duration formatting, OpenCode's config, data and state paths, and path comparison, rename and link removal that behave the same on Windows. Also re-exports `./service-http` and `./ffmpeg`. |
+| `./stock-app` | Locates the stock OpenCode CLI on macOS, Windows and Linux, reads a CLI's version and builds an environment without inherited OpenCode overrides. |
 | `./instruction-fragments` | Format for generated instruction files whose fragments apply to all agents, only the primary agent or only sub-agents. |
 | `./plugin-paths` | Maps plugin IDs to their workspace directories and `file://` URLs. |
 | `./compat` | Reads `opencode-compat.json` and checks the installed OpenCode and package versions against it. |
