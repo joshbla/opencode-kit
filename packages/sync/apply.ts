@@ -69,6 +69,7 @@ import {
   type CliShimDefinition,
   type CliShimId,
 } from "./cli-shims.ts"
+import { readPluginEntries } from "./config-layout.ts"
 import {
   backupUnmanagedInstructionFiles,
   buildSyncInstructions,
@@ -819,7 +820,7 @@ export function sanitizeConfigForIsolatedCheck(
   if (!isJsonObject(value)) return walk(value, false)
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => {
-      const sanitized = walk(item, key === "plugin", key)
+      const sanitized = walk(item, key === "plugin" || key === "plugins", key)
       return [key, key === "mcp" ? disableMcpServers(sanitized) : sanitized]
     }),
   )
@@ -832,13 +833,22 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 /** Direct `mcp` entries switch off with `enabled: false`; entries under `mcp.servers` with `disabled: true`. */
 function disableMcpServers(mcp: unknown): unknown {
   if (!isJsonObject(mcp)) return mcp
-  const withFlag = (servers: Record<string, unknown>, flag: Record<string, boolean>) =>
+  const isMcpServerDef = (value: unknown): boolean =>
+    isJsonObject(value) && (value.type === "local" || value.type === "remote")
+  const withFlag = (servers: Record<string, unknown>, flag: Record<string, boolean>, preserveTimeout = false) =>
     Object.fromEntries(
-      Object.entries(servers).map(([id, server]) => [id, isJsonObject(server) ? { ...server, ...flag } : server]),
+      Object.entries(servers).map(([id, server]) => [
+        id,
+        preserveTimeout && id === "timeout" && !isMcpServerDef(server)
+          ? server
+          : isJsonObject(server)
+            ? { ...server, ...flag }
+            : server,
+      ]),
     )
   const { servers, ...direct } = mcp
   return {
-    ...withFlag(direct, { enabled: false }),
+    ...withFlag(direct, { enabled: false }, true),
     ...(servers === undefined ? {} : { servers: isJsonObject(servers) ? withFlag(servers, { disabled: true }) : servers }),
   }
 }
@@ -903,11 +913,7 @@ function linkHomePrerequisites(liveHome: string, sandboxHome: string, links: Non
 }
 
 function configuredPlugins(config: unknown): readonly { readonly spec: string; readonly options: unknown }[] {
-  const plugins = isJsonObject(config) && Array.isArray(config.plugin) ? config.plugin : []
-  return plugins.flatMap((entry) => {
-    const [spec, options] = Array.isArray(entry) ? entry : [entry, undefined]
-    return typeof spec === "string" ? [{ spec, options }] : []
-  })
+  return readPluginEntries(config)
 }
 
 /** The environment of this machine's own service, without any configuration override inherited from the caller. */
@@ -1250,9 +1256,8 @@ function servicePackConfigChanged(
   if (typeof previousParsed !== "object" || previousParsed === null || Array.isArray(previousParsed)) {
     return true
   }
-  const prevRoot = previousParsed as Record<string, unknown>
-  const prevPlugins = Array.isArray(prevRoot.plugin) ? prevRoot.plugin : []
-  const nextPlugins = compiled.config.plugin
+  const prevPlugins = configuredPlugins(previousParsed)
+  const nextPlugins = configuredPlugins(compiled.config)
 
   // Map service-class pack IDs to plugin directory names they own.
   const servicePluginNames = new Set<string>()
@@ -1260,16 +1265,17 @@ function servicePackConfigChanged(
   for (const id of site.accounts?.servicePlugins ?? []) servicePluginNames.add(id)
 
   const pluginPaths = extendPluginPaths(site.pluginPaths)
-  const extractServiceEntries = (plugins: readonly unknown[]): unknown[] =>
-    plugins.filter((entry) => {
-      const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
-      const parsed = parsePluginLocation(url, pluginPaths)
-      if (parsed !== null && servicePluginNames.has(parsed.pluginId)) return true
-      for (const name of servicePluginNames) {
-        if (url.endsWith(`/plugins/v2/${name}`) || url.endsWith(`/${name}`)) return true
-      }
-      return false
-    })
+  const extractServiceEntries = (plugins: readonly { readonly spec: string; readonly options: unknown }[]) =>
+    plugins
+      .filter(({ spec: url }) => {
+        const parsed = parsePluginLocation(url, pluginPaths)
+        if (parsed !== null && servicePluginNames.has(parsed.pluginId)) return true
+        for (const name of servicePluginNames) {
+          if (url.endsWith(`/plugins/v2/${name}`) || url.endsWith(`/${name}`)) return true
+        }
+        return false
+      })
+      .map(({ spec, options }) => ({ spec, options: options === undefined ? {} : options }))
 
   return !isDeepStrictEqual(extractServiceEntries(prevPlugins), extractServiceEntries(nextPlugins))
 }
@@ -1289,18 +1295,9 @@ function legacyPluginUrlsMigrated(
   if (typeof previousParsed !== "object" || previousParsed === null || Array.isArray(previousParsed)) {
     return false
   }
-  const prevPlugins = Array.isArray((previousParsed as Record<string, unknown>).plugin)
-    ? ((previousParsed as Record<string, unknown>).plugin as readonly unknown[])
-    : []
-  const prevHasLegacy = prevPlugins.some((entry) => {
-    const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
-    return isLegacyPluginUrl(url, pluginPaths)
-  })
+  const prevHasLegacy = configuredPlugins(previousParsed).some(({ spec }) => isLegacyPluginUrl(spec, pluginPaths))
   if (!prevHasLegacy) return false
-  return compiled.config.plugin.some((entry) => {
-    const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
-    return parsePluginLocation(url, pluginPaths)?.layout === "workspace"
-  })
+  return configuredPlugins(compiled.config).some(({ spec }) => parsePluginLocation(spec, pluginPaths)?.layout === "workspace")
 }
 
 function buildRestartCommand(level: "service" | "desktop" | "service+desktop"): string {

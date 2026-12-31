@@ -423,7 +423,7 @@ test("compileInstructions uses native Windows paths and omits machine.local when
   assert.ok(envFrag)
   assert.match(envFrag.text, /`win32` \(`x64`, `desktop`\)/)
   assert.ok(envFrag.text.includes("D:\\Projects\\config"))
-  assert.ok(envFrag.text.includes("C:\\Users\\Tester\\AppData\\Local\\opencode\\browser-output\\playwright-cli\\<session>"))
+  assert.ok(envFrag.text.includes("C:\\Users\\Tester\\.local\\share\\opencode\\browser-output\\playwright-cli\\<session>"))
 })
 
 test("compileInstructions supports legacy transitional mode without synthesizing a second conflicting MCP inventory", () => {

@@ -202,9 +202,9 @@ function envAbsoluteDir(
 
 /**
  * Resolves OpenCode's default config, data, state, cache, and database paths across POSIX and Windows.
- * - POSIX (`darwin`, `linux`, etc.): `XDG_*_HOME` overrides defaulting to `~/.config`, `~/.local/share`, `~/.local/state`, `~/.cache`.
- * - Windows (`win32`): `XDG_*_HOME` when explicitly set, otherwise `APPDATA` (config) and `LOCALAPPDATA` (data, state, cache),
- *   defaulting to `<home>\AppData\Roaming` and `<home>\AppData\Local`.
+ * On all platforms (`darwin`, `linux`, `win32`, etc.), honors explicit `XDG_*_HOME` overrides and otherwise
+ * defaults to `<home>/.config`, `<home>/.local/share`, `<home>/.local/state`, and `<home>/.cache`
+ * (using native Windows separators on `win32`, matching `opencode debug paths`).
  * Appends `opencode` to each directory and fails closed on non-absolute `home` or environment overrides.
  */
 export function resolveXdgPaths(
@@ -215,24 +215,6 @@ export function resolveXdgPaths(
   const pathOps = pathModuleFor(platform)
   if (typeof home !== "string" || !pathOps.isAbsolute(home)) {
     throw new Error("resolveXdgPaths requires an absolute home directory")
-  }
-
-  if (platform === "win32") {
-    const appData = envAbsoluteDir(env, "APPDATA", pathOps)
-    const localAppData = envAbsoluteDir(env, "LOCALAPPDATA", pathOps)
-    const roamingDefault = appData === undefined ? pathOps.join(home, "AppData", "Roaming") : appData
-    const localDefault = localAppData === undefined ? pathOps.join(home, "AppData", "Local") : localAppData
-
-    const configBase = envAbsoluteDir(env, "XDG_CONFIG_HOME", pathOps)
-    const dataBase = envAbsoluteDir(env, "XDG_DATA_HOME", pathOps)
-    const stateBase = envAbsoluteDir(env, "XDG_STATE_HOME", pathOps)
-    const cacheBase = envAbsoluteDir(env, "XDG_CACHE_HOME", pathOps)
-
-    const config = pathOps.join(configBase === undefined ? roamingDefault : configBase, "opencode")
-    const data = pathOps.join(dataBase === undefined ? localDefault : dataBase, "opencode")
-    const state = pathOps.join(stateBase === undefined ? localDefault : stateBase, "opencode")
-    const cache = pathOps.join(cacheBase === undefined ? localDefault : cacheBase, "opencode")
-    return { config, data, state, cache, database: pathOps.join(data, "opencode.db") }
   }
 
   const configBase = envAbsoluteDir(env, "XDG_CONFIG_HOME", pathOps)

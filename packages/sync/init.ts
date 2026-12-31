@@ -8,6 +8,7 @@ import {
   ARCHITECTURES, CompileError, compileMachineConfig, machinePaths, parseJsonc, pathsOf, PLATFORMS, validateMachineManifest,
   type CompiledMachine, type CompileProbes, type MachineManifest, type PackSelection, type Surface,
 } from "./engine/index.ts"
+import { invalidPluginId, parsePluginEntry, rawPluginEntries, readPluginEntries, validateConfigSections } from "./config-layout.ts"
 import { buildSyncInstructions, findLegacyMachineRulesPath, hasLocalMachineRulesFile } from "./instructions.ts"
 import { compareConfigParity } from "./parity.ts"
 import { createHostProbes, detectSurface } from "./probes.ts"
@@ -56,15 +57,24 @@ export type InitResult = {
 
 const isObject = (value: unknown): value is Json => value !== null && typeof value === "object" && !Array.isArray(value)
 const objectOf = (value: unknown): Json => isObject(value) ? value : {}
-const listOf = (value: unknown): readonly unknown[] => Array.isArray(value) ? value : []
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 // ---- Reading an existing configuration ----
 
-function pluginsOf(config: Json, pluginPaths: PluginPathMap): ExistingPlugin[] {
-  return listOf(config.plugin).map(entry => {
-    const [target, options] = Array.isArray(entry) ? entry : [entry, undefined]
-    const source = String(target)
+function pluginsOf(config: Json, pluginPaths: PluginPathMap): { readonly plugins: ExistingPlugin[]; readonly invalidIds: readonly string[] } {
+  const invalidIds: string[] = []
+  const plugins = rawPluginEntries(config).map((entry, index) => {
+    const parsedEntry = parsePluginEntry(entry)
+    if (parsedEntry === null) {
+      const id = invalidPluginId(index)
+      invalidIds.push(id)
+      return {
+        name: id,
+        checkout: undefined,
+        options: {},
+      }
+    }
+    const { spec: source, options } = parsedEntry
     const parsed = parsePluginLocation(source, pluginPaths)
     if (parsed !== null) {
       return {
@@ -75,9 +85,16 @@ function pluginsOf(config: Json, pluginPaths: PluginPathMap): ExistingPlugin[] {
     }
     if (!source.startsWith("file:")) return { name: source, checkout: undefined, options: objectOf(options) }
     const windows = /^file:\/\/\/[A-Za-z]:/i.test(source)
-    const path = fileURLToPath(source, { windows }).replaceAll("\\", "/").replace(/\/+$/, "")
-    return { name: path.split("/").at(-1)!, checkout: undefined, options: objectOf(options) }
+    try {
+      const path = fileURLToPath(source, { windows }).replaceAll("\\", "/").replace(/\/+$/, "")
+      return { name: path.split("/").at(-1)!, checkout: undefined, options: objectOf(options) }
+    } catch {
+      const id = invalidPluginId(index)
+      invalidIds.push(id)
+      return { name: id, checkout: undefined, options: {} }
+    }
   })
+  return { plugins, invalidIds }
 }
 
 // ---- Checklist ----
@@ -147,11 +164,8 @@ function machineChecklist(manifest: MachineManifest, wanted: CompiledMachine, ho
   }
   if (surface === "desktop") {
     const pluginPaths = extendPluginPaths(site.pluginPaths)
-    const gui = wanted.config.plugin
-      .map(entry => {
-        const spec = String(typeof entry === "string" ? entry : entry[0])
-        return parsePluginLocation(spec, pluginPaths)?.pluginId ?? spec.split("/").at(-1)!
-      })
+    const gui = readPluginEntries(wanted.config)
+      .map(({ spec }) => parsePluginLocation(spec, pluginPaths)?.pluginId ?? spec.split("/").at(-1)!)
       .filter(plugin => hasGui(checkoutDir, toolkitDir, plugin, pluginPaths, site.pluginPaths))
     const trusted = [...new Set([...gui, ...wanted.requiredDesktopOverrides])]
     if (trusted.length > 0) items.push({ category: "desktop-trust", title: "Trust the Desktop plugins", detail: `Approve these in OpenCode Desktop when it asks, and again after their files change: ${trusted.join(", ")}.` })
@@ -292,7 +306,15 @@ export function initMachine(options: InitOptions): InitResult {
     preset = options.preset === undefined ? site.presets?.recommend?.({ platform, surface }) : options.preset
     accounts = site.accounts?.initial(host, preset)
   } else {
-    const plugins = pluginsOf(existing, extendPluginPaths(site.pluginPaths))
+    for (const issue of validateConfigSections(existing, "existing")) {
+      if (issue.section === "plugin") {
+        lossy(host, `Invalid existing configuration: ${issue.section} ${issue.key}`, issue.detail)
+      }
+    }
+    const { plugins, invalidIds } = pluginsOf(existing, extendPluginPaths(site.pluginPaths))
+    for (const id of invalidIds) {
+      lossy(host, `Invalid plugin entry: ${id}`, "The existing configuration contains a malformed plugin entry.")
+    }
     if (site.legacyImport === undefined) throw new Error("This checkout defines no import for an existing configuration; run `oc-sync init` without --from-existing")
     const imported = site.legacyImport.run(existing, plugins, host, options.preset)
     preset = options.preset === undefined ? imported.preset : options.preset

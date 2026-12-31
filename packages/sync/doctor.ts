@@ -31,6 +31,7 @@ import {
   type MachineManifest,
 } from "./engine/index.ts"
 import { checkCliShims, defaultBinDir, isBinDirOnPath } from "./cli-shims.ts"
+import { readPluginEntries } from "./config-layout.ts"
 import {
   agentsInstructionsPath,
   buildSyncInstructions,
@@ -178,13 +179,7 @@ function normalizePluginToken(raw: string): string {
 function extractExpectedPluginNames(compiled: CompiledMachine, pluginPaths: PluginPathMap): readonly string[] {
   const out: string[] = []
   const seen = new Set<string>()
-  for (const entry of compiled.config.plugin) {
-    const spec =
-      typeof entry === "string"
-        ? entry
-        : Array.isArray(entry) && typeof entry[0] === "string"
-          ? entry[0]
-          : ""
+  for (const { spec } of readPluginEntries(compiled.config)) {
     const parsed = parsePluginLocation(spec, pluginPaths)
     const name = parsed !== null ? parsed.pluginId.toLowerCase() : normalizePluginToken(spec)
     if (name.length > 0 && !seen.has(name)) {
@@ -197,15 +192,7 @@ function extractExpectedPluginNames(compiled: CompiledMachine, pluginPaths: Plug
 
 function compiledExpectsWorkspaceLayout(compiled: CompiledMachine | null, pluginPaths: PluginPathMap): boolean {
   if (compiled === null) return false
-  return compiled.config.plugin.some((entry) => {
-    const spec =
-      typeof entry === "string"
-        ? entry
-        : Array.isArray(entry) && typeof entry[0] === "string"
-          ? entry[0]
-          : ""
-    return parsePluginLocation(spec, pluginPaths)?.layout === "workspace"
-  })
+  return readPluginEntries(compiled.config).some(({ spec }) => parsePluginLocation(spec, pluginPaths)?.layout === "workspace")
 }
 
 function inspectLoadedPlugins(plugins: readonly unknown[], pluginPaths: PluginPathMap): {
