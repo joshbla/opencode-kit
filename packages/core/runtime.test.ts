@@ -334,16 +334,16 @@ test("resolveXdgPaths resolves macOS, Linux, and Windows defaults and env overri
     },
   )
 
-  // Windows defaults (no env vars)
+  // Windows defaults (matches `opencode debug paths`: <home>\.config, .local\share, .local\state, .cache)
   assert.deepEqual(resolveXdgPaths({}, "win32", "C:\\Users\\alice"), {
-    config: "C:\\Users\\alice\\AppData\\Roaming\\opencode",
-    data: "C:\\Users\\alice\\AppData\\Local\\opencode",
-    state: "C:\\Users\\alice\\AppData\\Local\\opencode",
-    cache: "C:\\Users\\alice\\AppData\\Local\\opencode",
-    database: "C:\\Users\\alice\\AppData\\Local\\opencode\\opencode.db",
+    config: "C:\\Users\\alice\\.config\\opencode",
+    data: "C:\\Users\\alice\\.local\\share\\opencode",
+    state: "C:\\Users\\alice\\.local\\state\\opencode",
+    cache: "C:\\Users\\alice\\.cache\\opencode",
+    database: "C:\\Users\\alice\\.local\\share\\opencode\\opencode.db",
   })
 
-  // Windows APPDATA / LOCALAPPDATA overrides
+  // Windows ignores APPDATA / LOCALAPPDATA for OpenCode XDG paths
   assert.deepEqual(
     resolveXdgPaths(
       {
@@ -354,32 +354,34 @@ test("resolveXdgPaths resolves macOS, Linux, and Windows defaults and env overri
       "C:\\Users\\alice",
     ),
     {
-      config: "D:\\Roaming\\opencode",
-      data: "D:\\Local\\opencode",
-      state: "D:\\Local\\opencode",
-      cache: "D:\\Local\\opencode",
-      database: "D:\\Local\\opencode\\opencode.db",
+      config: "C:\\Users\\alice\\.config\\opencode",
+      data: "C:\\Users\\alice\\.local\\share\\opencode",
+      state: "C:\\Users\\alice\\.local\\state\\opencode",
+      cache: "C:\\Users\\alice\\.cache\\opencode",
+      database: "C:\\Users\\alice\\.local\\share\\opencode\\opencode.db",
     },
   )
 
-  // Windows explicit XDG overrides take precedence over APPDATA / LOCALAPPDATA
+  // Windows explicit XDG overrides
   assert.deepEqual(
     resolveXdgPaths(
       {
         APPDATA: "D:\\Roaming",
         LOCALAPPDATA: "D:\\Local",
         XDG_CONFIG_HOME: "E:\\xdg-cfg",
+        XDG_DATA_HOME: "E:\\xdg-data",
         XDG_STATE_HOME: "E:\\xdg-state",
+        XDG_CACHE_HOME: "E:\\xdg-cache",
       },
       "win32",
       "C:\\Users\\alice",
     ),
     {
       config: "E:\\xdg-cfg\\opencode",
-      data: "D:\\Local\\opencode",
+      data: "E:\\xdg-data\\opencode",
       state: "E:\\xdg-state\\opencode",
-      cache: "D:\\Local\\opencode",
-      database: "D:\\Local\\opencode\\opencode.db",
+      cache: "E:\\xdg-cache\\opencode",
+      database: "E:\\xdg-data\\opencode\\opencode.db",
     },
   )
 
@@ -387,7 +389,7 @@ test("resolveXdgPaths resolves macOS, Linux, and Windows defaults and env overri
   assert.throws(() => resolveXdgPaths({}, "linux", "relative/home"), /absolute home/)
   assert.throws(() => resolveXdgPaths({ XDG_DATA_HOME: "relative" }, "darwin", "/Users/alice"), /XDG_DATA_HOME must be an absolute path/)
   assert.throws(() => resolveXdgPaths({ XDG_CONFIG_HOME: "" }, "linux", "/home/alice"), /XDG_CONFIG_HOME must be an absolute path/)
-  assert.throws(() => resolveXdgPaths({ LOCALAPPDATA: "AppData\\Local" }, "win32", "C:\\Users\\alice"), /LOCALAPPDATA must be an absolute path/)
+  assert.throws(() => resolveXdgPaths({ XDG_STATE_HOME: "relative\\state" }, "win32", "C:\\Users\\alice"), /XDG_STATE_HOME must be an absolute path/)
 })
 
 test("defaultStatePath and defaultDataPath derive safe subpaths and reject escapes", () => {
@@ -400,8 +402,12 @@ test("defaultStatePath and defaultDataPath derive safe subpaths and reject escap
     "/tmp/custom/opencode/media-prep/out",
   )
   assert.equal(
-    defaultStatePath("logs/machine-load.jsonl", { LOCALAPPDATA: "D:\\Local" }, "win32", "C:\\Users\\alice"),
-    "D:\\Local\\opencode\\logs\\machine-load.jsonl",
+    defaultStatePath("logs/machine-load.jsonl", {}, "win32", "C:\\Users\\alice"),
+    "C:\\Users\\alice\\.local\\state\\opencode\\logs\\machine-load.jsonl",
+  )
+  assert.equal(
+    defaultStatePath("logs/machine-load.jsonl", { XDG_STATE_HOME: "D:\\State" }, "win32", "C:\\Users\\alice"),
+    "D:\\State\\opencode\\logs\\machine-load.jsonl",
   )
   assert.equal(
     defaultDataPath("..literal-prefix", {}, "linux", "/home/alice"),
@@ -452,11 +458,21 @@ test("isInsideNodeModules and resolveHelperCacheDir preserve git checkouts and r
     resolveHelperCacheDir(
       "agy-acp",
       "C:\\app\\node_modules\\.local\\agy-acp",
-      { LOCALAPPDATA: "D:\\Local" },
+      {},
       "win32",
       "C:\\Users\\alice",
     ),
-    "D:\\Local\\opencode\\opencode-kit\\agy-acp",
+    "C:\\Users\\alice\\.cache\\opencode\\opencode-kit\\agy-acp",
+  )
+  assert.equal(
+    resolveHelperCacheDir(
+      "agy-acp",
+      "C:\\app\\node_modules\\.local\\agy-acp",
+      { XDG_CACHE_HOME: "D:\\Cache" },
+      "win32",
+      "C:\\Users\\alice",
+    ),
+    "D:\\Cache\\opencode\\opencode-kit\\agy-acp",
   )
 
   // Reject invalid subdir or empty repoLocalDir.

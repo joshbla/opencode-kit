@@ -115,6 +115,7 @@ Installed scheduler files are tracked in `sync-state.json` under `managedArtifac
   - Scheduled checks install `<XDG_CONFIG_HOME or ~/.config>/systemd/user/opencode-oc-sync-check.{service,timer}` (escaping `%` as `%%` and `$` as `$$` in `ExecStart=`) and enable via `systemctl --user`. If no user systemd session is active, `schedule install` fails cleanly with actionable guidance (`loginctl enable-linger` or cron) and leaves no orphan files.
   - Standalone `skills-sync` CLI resolves the config directory via shared XDG paths (`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`).
 - **Windows (`win32`):**
+  - OpenCode config, data, state, and cache directories default to `<home>\.config\opencode`, `<home>\.local\share\opencode`, `<home>\.local\state\opencode`, and `<home>\.cache\opencode` (honoring `XDG_*_HOME` overrides, matching `opencode debug paths`), rather than `%APPDATA%` or `%LOCALAPPDATA%`.
   - Notifications use a static PowerShell toast script reading title/body from environment variables (`OPENCODE_NOTIFY_TITLE` / `OPENCODE_NOTIFY_BODY`, XML-escaped) with zero command interpolation, and skip gracefully in headless/SSH/Services/CI sessions.
   - Scheduled checks write `<configDir>/scheduled-check-task.xml` (with a valid `<Principals><Principal id="Author">` block matching `<Actions Context="Author">`) and register Windows Scheduled Task `OpenCode-oc-sync-check` via `schtasks.exe /Create /XML ... /F`, invoking `node.exe` directly and rejecting `%` in scheduled-task paths because Windows Task Scheduler expands `%VAR%` references independently of `cmd.exe`. Status checks inspect `<Enabled>` flags in `schtasks.exe /Query /TN ... /XML` locale-independently.
   - Backup rollback commands, `.ps1` shims, PATH hints, and PowerShell fleet commands escape ASCII apostrophes and Unicode typographic quotes (`\u2018`–`\u201F`) safely. POSIX `chmodSync` calls are guarded on `win32` because Windows relies on user-profile NTFS ACLs rather than POSIX mode bits.
@@ -143,7 +144,7 @@ Installed scheduler files are tracked in `sync-state.json` under `managedArtifac
 
 ## Files on the machine
 
-Both live in OpenCode's configuration directory (`XDG_CONFIG_HOME/opencode` or platform default) and are never tracked in git.
+Both live in OpenCode's configuration directory (`$XDG_CONFIG_HOME/opencode`, or `<home>/.config/opencode` on all platforms) and are never tracked in git.
 
 | File | Contents |
 | --- | --- |
