@@ -56,7 +56,10 @@ export const macBanner: Banner = async (title, message, sound, group) => {
   await run(join(notifier.app, "Contents/MacOS/terminal-notifier"), bannerArgs(title, message, sound, group))
   if (sound.gain === 1) return
   const file = `/System/Library/Sounds/${sound.name}.aiff`
-  for (let play = 0; play < 2; play++) await run("afplay", ["-v", String(sound.gain), file])
+  // Notification Center already accepted the banner. A missing audio device must not trigger a resend.
+  try {
+    for (let play = 0; play < 2; play++) await run("afplay", ["-v", String(sound.gain), file])
+  } catch { console.warn("Page banner sent; amplified sound unavailable.") }
 }
 
 export async function secret(path: string) {

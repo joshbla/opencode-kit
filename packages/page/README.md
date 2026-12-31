@@ -4,6 +4,8 @@ OpenCode V2 plugin that adds a `page` tool so agents can alert the user through 
 
 ## Design
 
+For one-shot macOS banners, set `desktopOnly: true` and `desktop: true` together. This mode needs the notifier and notification permission. It skips phone credentials, Pushover, emergency records, repeats and cancellation hooks. A failed banner is a delivery error. Existing phone configurations keep their behavior. A switch to desktop-only leaves any previous phone emergency to be acknowledged in Pushover.
+
 Only the active agent knows what waiting costs, so the agent chooses an urgency level and provides a single-line reason that can be triaged from a lock screen. Sub-agent roles should deny `page` in their agent permission configuration so child agents escalate to their orchestrator instead of paging the user directly.
 
 ## Urgency levels
@@ -35,7 +37,9 @@ Only the active agent knows what waiting costs, so the agent chooses an urgency 
 
 ## Configuration
 
-Register the plugin in your OpenCode configuration with all four required options:
+For desktop-only delivery use `{ "desktopOnly": true, "desktop": true }`. Successful banners count as delivery for channel requests too, so they can suppress a phone alert from the host. Enable phone delivery instead if alerts must reach you away from the Mac.
+
+For Pushover delivery register the plugin with all four options:
 
 ```json
 ["file:///path/to/packages/page", {

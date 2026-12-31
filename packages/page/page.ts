@@ -78,7 +78,10 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
   return {
     id: "local.page",
     async setup(ctx) {
-      const options = pageToolOptions(ctx.options)
+      const desktopOnly = ctx.options.desktopOnly === true
+      if (ctx.options.desktopOnly !== undefined && typeof ctx.options.desktopOnly !== "boolean") throw new Error("Invalid desktopOnly setting")
+      if (desktopOnly && ctx.options.desktop !== true) throw new Error("Desktop-only paging needs desktop banners")
+      const options = desktopOnly ? undefined : pageToolOptions(ctx.options)
       /** Per root conversation, the blocker sends and reply cancels still queued or running, and their queue. */
       const queues = new Map<string, { pending: number; tail: Promise<unknown> }>()
       /** Runs a root conversation's blocker sends and reply cancels one at a time, in order. */
@@ -107,17 +110,20 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
       }
 
       const pageText = (text: string, titles: string[]) => `${text}\n${titles.join(" › ")}`
-      const pageFields = async (level: Level, message: string): Promise<Record<string, string>> => ({
-        token: await secret(options.appTokenFile), user: await secret(options.userKeyFile), title: `OpenCode: ${LEVELS[level].label}`, message, priority: String(LEVELS[level].priority),
+      const pageFields = async (phone: PageOptions, level: Level, message: string): Promise<Record<string, string>> => ({
+        token: await secret(phone.appTokenFile), user: await secret(phone.userKeyFile), title: `OpenCode: ${LEVELS[level].label}`, message, priority: String(LEVELS[level].priority),
       })
       /** Shows the Mac banner when enabled. False if it could not be shown. */
-      const showBanner = async (level: Level, message: string, rootID: string) => !options.desktop ||
+      const showBanner = async (level: Level, message: string, rootID: string) => options?.desktop === false ||
         await banner(`OpenCode: ${LEVELS[level].label}`, message, LEVELS[level].sound, rootID).then(() => true, () => false)
+      async function desktopPage(level: Level, message: string, rootID: string) {
+        if (!await showBanner(level, message, rootID)) throw new Error("Mac banner failed. Check notification permissions for OpenCode Pages. Phone delivery is off.")
+      }
 
       await ctx.tool.transform(tools => {
         tools.add({
           name: toolName,
-          description,
+          description: desktopOnly ? "Show one Mac notification when the user must act or decide. No phone delivery or repeats. No code, file contents, secrets or personal data." : description,
           input: Schema.Struct({
             level: Schema.Literals(["soon", "issue", "blocker"]).annotate({ description: "soon = back within a few minutes; issue = a real problem; blocker = work fully stopped until the user responds" }),
             reason: Schema.String.annotate({ description: `One line, under ${MAX_REASON} characters, saying what you need and why. No code, secrets or personal data.` }),
@@ -125,10 +131,15 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
           options: { codemode: false },
           async execute({ level, reason }, context) {
             const text = reason.trim()
-            if (text === "" || text.includes("\n")) throw new Error("Give the reason as a single non-empty line")
+            if (text === "" || /[\r\n\0]/.test(text)) throw new Error("Give the reason as a single non-empty line")
             if (text.length > MAX_REASON) throw new Error(`Keep the reason under ${MAX_REASON} characters`)
             const { rootID, titles } = await lineage(context.sessionID)
             const message = pageText(text, titles)
+            if (options === undefined) {
+              if (context.sessionID !== rootID) throw new Error("Only main chats can page")
+              await desktopPage(level, message, rootID)
+              return { content: "Sent one Mac notification. Phone delivery is off." }
+            }
             const send = async () => {
               let chosen: Level = level
               let note = ""
@@ -137,7 +148,7 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
                 chosen = "issue"
                 note = " An emergency was already sent for this conversation in the last 30 minutes, so this one went out as high priority."
               }
-              const fields = await pageFields(chosen, message)
+              const fields = await pageFields(options, chosen, message)
               if (LEVELS[chosen].priority !== 2) {
                 await pushover(post, messagesEndpoint, fields, context.signal)
                 return { chosen, note }
@@ -163,7 +174,12 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
         })
       })
 
-      async function cancel(rootID: string) {
+      if (options === undefined) return provideSendPage(ctx.location.directory, async ({ sessionID, level, text }) => {
+        const { rootID, titles } = await lineage(sessionID)
+        await desktopPage(level, pageText(text, titles), rootID)
+      })
+
+      const cancel = async (rootID: string) => {
         const records = await readEmergencies(options.stateDir, now(), rootID)
         if (records.length === 0) return
         try {
@@ -199,7 +215,7 @@ export function createPagePlugin(post: Post = fetch, banner: Banner = macBanner,
       return provideSendPage(ctx.location.directory, async ({ sessionID, level, text }) => {
         const { rootID, titles } = await lineage(sessionID)
         const message = pageText(text, titles)
-        await pushover(post, messagesEndpoint, await pageFields(level, message), AbortSignal.timeout(15000))
+        await pushover(post, messagesEndpoint, await pageFields(options, level, message), AbortSignal.timeout(15000))
         if (!await showBanner(level, message, rootID)) console.warn(`Page delivered for ${rootID}; desktop banner unavailable.`)
       })
     },
