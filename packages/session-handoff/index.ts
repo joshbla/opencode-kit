@@ -1,11 +1,10 @@
-import { withKitMetadata } from "@opencode-kit/core/messages"
-import { createMessageID } from "@opencode-kit/core/runtime"
-import { recordNotice } from "@opencode-kit/core/notice-origin"
+import { createCommandForms } from "@opencode-kit/core/command-form"
 import { Plugin } from "@opencode/plugin"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
 import type { Plugin as NativePlugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { isAutomation } from "@opencode-kit/core/automation-prompt"
+import { handoffCommand } from "./command.ts"
 import { errorText, service } from "./handoff.ts"
 import { Handoff } from "./rpc.ts"
 
@@ -23,18 +22,10 @@ const plugin: NativePlugin.Plugin = {
         catch (cause) { return error("refused", errorText(cause), {}) }
       } })
       api = service(ctx, async event => { await rpc.events.emit("opened", event) })
+      const forms = await createCommandForms(ctx, { prefix: "frm_cmd_handoff_" })
       await ctx.command.transform(editor => editor.add({
-        name: "handoff", description: "/handoff [status] for history, /handoff <n> to allow n more, or /handoff off",
-        async execute({ sessionID, prompt }) {
-          let text: string
-          try { text = await api.command(sessionID, prompt.text) }
-          catch (cause) { text = errorText(cause) }
-          await ctx.session.synthetic({
-            sessionID, id: recordNotice("command", sessionID, createMessageID(), text), text,
-            description: text.split("\n")[0]!, resume: false,
-            metadata: withKitMetadata(undefined, { kind: "command", origin: "command" }),
-          })
-        },
+        name: "handoff", description: "/handoff to choose, /handoff <n> to allow n more, /handoff status for history, or /handoff off",
+        execute: handoffCommand(ctx, api, forms),
       }))
       await ctx.tool.transform(editor => editor.add({
         name: "session_handoff",
@@ -54,7 +45,7 @@ const plugin: NativePlugin.Plugin = {
           catch { console.warn("Handoff telemetry could not observe an execution event.") }
         }
       })().catch(() => { if (!lifetime.signal.aborted) console.warn("Handoff telemetry subscription stopped.") })
-      return () => lifetime.abort()
+      return async () => { lifetime.abort(); await forms.dispose() }
     } })).effect(native)
     // Stop only the handed-off run's continuation. A bare interrupt counts as a
     // shutdown, which leaves OpenCode's execution claim in place, so the next

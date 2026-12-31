@@ -9,7 +9,8 @@ Requires OpenCode's `session["experimental.step"]` hook and the `experimental.co
 Disabled in top-level chats until enabled per chat with the `/compaction` command (which posts a collapsed notice without starting a model turn):
 
 - `/compaction <n>` — allows the agent to compact this chat up to `n` more times before handing off. Running it again updates the remaining allowance while keeping history. Top-level chats only.
-- `/compaction status` (or `/compaction`) — shows compactions used/remaining, the current model's heads-up and compaction-due sizes, and a log of prior compactions (time, size before/after, trigger, and scope).
+- `/compaction` on its own — opens a form in the chat with common allowances, off (while enabled), full status, and a field for any other number. It works in clients that cannot add arguments to a picked command, such as the iOS app, and expires after five minutes. Sub-agent chats get the status instead.
+- `/compaction status` — shows compactions used/remaining, the current model's heads-up and compaction-due sizes, and a log of prior compactions (time, size before/after, trigger, and scope).
 - `/compaction off` — disables compaction for this chat and future handoff successors (running successors keep their own setting).
 
 Pair `/compaction <n>` with [`/handoff <n>`](../../session-handoff/README.md) for a repeating cycle where each handoff successor starts with a fresh compaction allowance. Without `/handoff`, the agent is instructed to stop at a natural point and report to the user once its compactions are exhausted.

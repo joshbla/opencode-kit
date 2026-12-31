@@ -1,3 +1,4 @@
+import { createCommandForms } from "@opencode-kit/core/command-form"
 import { withKitMetadata } from "@opencode-kit/core/messages"
 import { createMessageID } from "@opencode-kit/core/runtime"
 import { recordNotice } from "@opencode-kit/core/notice-origin"
@@ -30,17 +31,45 @@ export default Plugin.define({
         return await api.inherit(previousSessionID, sessionID)
       },
     })
+    const forms = await createCommandForms(ctx, { prefix: "frm_cmd_compaction_" })
+    const notice = async (sessionID: string, text: string) => {
+      await ctx.session.synthetic({
+        sessionID, id: recordNotice("command", sessionID, createMessageID(), text), text,
+        description: text.split("\n")[0]!, resume: false,
+        metadata: withKitMetadata(undefined, { kind: "command", origin: "command" }),
+      })
+    }
+    const run = async (sessionID: string, argument: string) => {
+      let text: string
+      try { text = await api.command(sessionID, argument) }
+      catch (cause) { text = errorText(cause) }
+      await notice(sessionID, text)
+    }
     await ctx.command.transform(editor => editor.add({
-      name: "compaction", description: "/compaction [status] for history, /compaction <n> to allow n more, or /compaction off",
+      name: "compaction", description: "/compaction to choose, /compaction <n> to allow n more, /compaction status for history, or /compaction off",
       async execute({ sessionID, prompt }) {
-        let text: string
-        try { text = await api.command(sessionID, prompt.text) }
-        catch (cause) { text = errorText(cause) }
-        await ctx.session.synthetic({
-          sessionID, id: recordNotice("command", sessionID, createMessageID(), text), text,
-          description: text.split("\n")[0]!, resume: false,
-          metadata: withKitMetadata(undefined, { kind: "command", origin: "command" }),
-        })
+        if (prompt.text.trim() !== "") return run(sessionID, prompt.text)
+        try {
+          if ((await ctx.session.get({ sessionID })).parentID !== undefined) return await run(sessionID, prompt.text)
+          const { enabled, text } = await api.overview(sessionID)
+          await forms.open({
+            sessionID, title: "Compaction",
+            field: {
+              key: "action", title: "Compaction allowance", custom: true,
+              description: `${text} Choose how many compactions to allow before handoff, or type any positive number.`,
+              options: [
+                { value: "2", label: "Allow 2 compactions" },
+                { value: "1", label: "Allow 1 compaction" },
+                { value: "3", label: "Allow 3 compactions" },
+                { value: "5", label: "Allow 5 compactions" },
+                ...(enabled ? [{ value: "off", label: "Turn compaction off" }] : []),
+                { value: "status", label: "Show full status" },
+                { value: "cancel", label: "Cancel" },
+              ],
+            },
+            onAnswer: value => run(sessionID, value),
+          })
+        } catch (cause) { await notice(sessionID, errorText(cause)) }
       },
     }))
     await ctx.tool.transform(editor => editor.add({
@@ -81,6 +110,6 @@ export default Plugin.define({
     // These outlive this location's hooks, so they come last: a setup that fails earlier leaves none behind.
     const withdraw = provideCompaction(ctx, transcriptDirectory(ctx.options), includedChildren)
     const unobserve = registerHarnessCompactionObserver({ onCompacted: api.harnessCompacted, onFailed: api.harnessCompactionFailed })
-    return () => { withdraw(); unobserve() }
+    return async () => { withdraw(); unobserve(); await forms.dispose() }
   },
 })

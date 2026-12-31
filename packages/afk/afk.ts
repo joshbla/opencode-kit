@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute } from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import { createCommandForms, type CommandFormField } from "@opencode-kit/core/command-form"
 import { withKitMetadata } from "@opencode-kit/core/messages"
 import { createMessageID } from "@opencode-kit/core/runtime"
 import { recordNotice } from "@opencode-kit/core/notice-origin"
@@ -128,6 +129,37 @@ export function awayFor(state: AfkState, sessionID: string): Away | undefined {
   return own === undefined ? state.all : own
 }
 
+/** The form answer that stands for `/afk` with nothing after it, since a form cannot return an empty choice. */
+const ON_HERE = "__afk_on__"
+const turnOnHere = { value: ON_HERE, label: "Turn AFK on (this chat)" }
+const turnOnAll = { value: "all", label: "Turn AFK on (all chats)" }
+const backHere = { value: "back", label: "I'm back (this chat)" }
+const backAll = { value: "back all", label: "I'm back (all chats)" }
+
+/** What /afk asks when nothing follows it, likeliest choice first. `state` is undefined when the file could not be read. */
+export function afkField(state: AfkState | undefined, sessionID: string): CommandFormField {
+  const cancel = { value: "cancel", label: "Cancel" }
+  // Only the all forms replace an unreadable file, so a note for this chat is not offered.
+  if (state === undefined) return {
+    key: "action", title: "AFK status",
+    description: "The saved AFK state could not be read. Turning AFK on or off for all chats replaces it.",
+    options: [turnOnAll, backAll, cancel],
+  }
+  const field = (summary: string, options: CommandFormField["options"]): CommandFormField => ({
+    key: "action", title: "AFK status", custom: true,
+    description: `${summary} Choose an option or type a custom away note.`,
+    options: [...options, cancel],
+  })
+  const away = awayFor(state, sessionID)
+  if (away === undefined) return state.all === undefined
+    ? field("AFK is off for this chat.", [turnOnHere, turnOnAll])
+    : field("AFK is off for this chat but on for all others.", [turnOnHere, turnOnAll, backAll])
+  const note = away.note === undefined ? "" : ` Note: "${away.note}".`
+  return state.all === undefined
+    ? field(`AFK is on for this chat.${note}`, [backHere, backAll, turnOnAll])
+    : field(`AFK is on for this chat and by default for all others.${note}`, [backHere, backAll])
+}
+
 type EntryHost = {
   list(input: { sessionID: string }): Promise<readonly { key: string; value: unknown }[]>
   put(input: { sessionID: string; key: string; value: string }): Promise<void>
@@ -197,24 +229,50 @@ export function createAfkPlugin(): Plugin.Plugin {
         warned.add(sessionID)
         console.warn(`AFK notice unavailable for ${sessionID}; work continues.`)
       })
+      async function notice(sessionID: string, text: string, description: string) {
+        await ctx.session.synthetic({
+          sessionID,
+          id: recordNotice("command", sessionID, createMessageID(), text),
+          text,
+          description,
+          metadata: withKitMetadata(undefined, { kind: "command", origin: "command" }),
+          resume: false,
+        })
+      }
+      const confirm = (sessionID: string, command: AfkCommand) =>
+        notice(sessionID, confirmation(command), `AFK ${command.away === undefined ? "off" : "on"}${command.all ? " everywhere" : ""}`)
       async function afk(sessionID: string, text: string) {
         const command = parseCommand(text)
         await runCommand(options.stateFile, sessionID, command)
-        const told = confirmation(command)
-        await ctx.session.synthetic({
-          sessionID,
-          id: recordNotice("command", sessionID, createMessageID(), told),
-          text: told,
-          description: `AFK ${command.away === undefined ? "off" : "on"}${command.all ? " everywhere" : ""}`,
-          metadata: withKitMetadata(undefined, { kind: "command", origin: "command" }),
-          resume: false,
+        await confirm(sessionID, command)
+      }
+      const forms = await createCommandForms(ctx, { prefix: "frm_cmd_afk_" })
+      async function ask(sessionID: string) {
+        const state = await readState(options.stateFile).catch(() => undefined)
+        await forms.open({
+          sessionID, title: "AFK", field: afkField(state, sessionID),
+          async onAnswer(value) {
+            const command = parseCommand(value === ON_HERE ? "" : value)
+            try { await runCommand(options.stateFile, sessionID, command) }
+            catch (error) {
+              // A form answer has no command left to fail, so the chat is told instead. The error can name local paths.
+              console.warn(`AFK could not be changed for ${sessionID}: ${String(error)}`)
+              await notice(sessionID, `${label}: AFK was not changed because its saved state could not be updated. If that state is damaged, /afk all or /afk back all replaces it.`, "AFK not changed")
+              return
+            }
+            try { await confirm(sessionID, command) }
+            catch (error) { console.warn(`AFK was changed for ${sessionID}, but its confirmation could not be shown: ${String(error)}`) }
+          },
         })
       }
 
       await ctx.command.transform(editor => {
         editor.add({
-          name: "afk", description: "/afk [note] or /afk back for this conversation; /afk all [note] or /afk back all for every conversation",
-          execute: input => afk(input.sessionID, input.prompt.text),
+          name: "afk", description: "/afk to choose; /afk <note> or /afk back for this conversation; /afk all [note] or /afk back all for every conversation",
+          async execute({ sessionID, prompt }) {
+            const main = prompt.text.trim() === "" && (await ctx.session.get({ sessionID })).parentID === undefined
+            await (main ? ask(sessionID) : afk(sessionID, prompt.text))
+          },
         })
       })
       // A prompt sent to an idle chat is awaited so it carries the notice on its own
@@ -222,7 +280,8 @@ export function createAfkPlugin(): Plugin.Plugin {
       await ctx.session.hook("prompt", event => reconcile(event.sessionID))
       await ctx.session.hook("context", event => { void reconcile(event.sessionID) })
       await ctx.tool.hook("execute.after", event => reconcile(event.sessionID))
-      return provideIsAway(ctx.location.directory, async sessionID => awayFor(await readState(options.stateFile), sessionID) !== undefined)
+      const withdraw = provideIsAway(ctx.location.directory, async sessionID => awayFor(await readState(options.stateFile), sessionID) !== undefined)
+      return async () => { withdraw(); await forms.dispose() }
     },
   }
 }

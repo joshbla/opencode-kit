@@ -7,7 +7,8 @@ The Desktop half targets OpenCode's experimental Psychoscript GUI contract (intr
 ## User controls
 
 - `/handoff <n>` allows that many further handoffs from the current chat. Repeating it replaces the remaining allowance; it does not erase lineage or telemetry. The latest active chat can renew an allowance; a failed latest chat with no successor can also be explicitly reactivated.
-- `/handoff status` (or `/handoff`) shows the remaining allowance and numbered chain history, including each chat’s state, subagent count, peak concurrency and any saved failure note. The `session-handoff.record` RPC provides the complete audit record.
+- `/handoff` on its own opens a form in the chat with common allowances, off (while enabled), full status and a field for any other number. It works in clients that cannot add arguments to a picked command, such as the iOS app, and expires after five minutes. Sub-agent chats and chats that have already handed off get the status instead.
+- `/handoff status` shows the remaining allowance and numbered chain history, including each chat’s state, subagent count, peak concurrency and any saved failure note. The `session-handoff.record` RPC provides the complete audit record.
 - `/handoff off` stops the entire chain, including when used from an earlier chat.
 
 The native server command posts a collapsed notice across clients without starting a model turn. Enabling and disabling also update an instruction entry. The Desktop plugin only opens successor tabs and needs no server-write capability. RPC is user-facing control, not a security boundary against an agent using the server API through its shell.

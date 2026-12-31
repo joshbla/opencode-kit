@@ -428,6 +428,15 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     return JSON.stringify(data)
   }
 
+  /** What the command's form shows: the status without its history. */
+  async function overview(id: string): Promise<{ enabled: boolean; text: string }> {
+    const found = await resolve(id)
+    if (found === undefined) return { enabled: false, text: "Compaction is off." }
+    const chat = await reconcile(id, found, undefined, true)
+    const head = status(chat).split("\n")[0]!
+    return { enabled: chat.enabled, text: chat.enabled ? `${head} ${await pointLine(id)}` : head }
+  }
+
   async function command(id: string, argument: string): Promise<string> {
     const action = parseCommand(argument)
     if (action === "status") {
@@ -869,7 +878,7 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     })
   }
 
-  return { command, statusRecord, state, inherit, forked, request, compactOverdue, compacting, stepping, harnessCompacted, harnessCompactionFailed }
+  return { command, overview, statusRecord, state, inherit, forked, request, compactOverdue, compacting, stepping, harnessCompacted, harnessCompactionFailed }
 }
 
 /**

@@ -20,6 +20,7 @@
     "./provider-capabilities": "./provider-capabilities.ts",
     "./model-policy": "./model-policy.ts",
     "./runtime": "./runtime.ts",
+    "./command-form": "./command-form.ts",
     "./compat": "./compat.ts",
     "./instruction-fragments": "./instruction-fragments.ts",
     "./inventory": "./inventory.ts",

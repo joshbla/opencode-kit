@@ -4,14 +4,15 @@
 
 ## Commands
 
-- `/afk` turns AFK on for this conversation only.
+- `/afk` on its own opens a form in the conversation showing the current state, with the likeliest change first and a field for a custom note. It works in clients that cannot add arguments to a picked command, such as the iOS app, and expires after five minutes. In a sub-agent conversation it turns AFK on there directly.
+- `/afk <note>` turns AFK on for this conversation only.
 - `/afk back` turns it off for this conversation only. While `/afk all` is on, this exempts the conversation and leaves the others away.
 - `/afk all` turns AFK on for every main conversation, current and future. It replaces any per-conversation choice, including earlier exemptions.
-- `/afk back all` turns AFK off everywhere, including conversations set with plain `/afk`. `/afk all back` does the same.
+- `/afk back all` turns AFK off everywhere, including conversations set individually. `/afk all back` does the same.
 
-Text after `/afk` or `/afk all` is passed on as a note, collapsed to one line: `/afk all lunch, back around 3`. Only the exact texts `back`, `back all` and `all back` turn AFK off; anything else is a note, so `/afk all back all` sets the note "back all" everywhere and `/afk back around 3` sets the note "back around 3". Running a command again replaces the note; running it with no text removes the note. A conversation's own `/afk` note wins over the `all` note. `all` and `back` are case-insensitive.
+Text after `/afk` or `/afk all`, or typed into the form, is treated the same way. It is passed on as a note, collapsed to one line: `/afk all lunch, back around 3`. Only the exact texts `back`, `back all` and `all back` turn AFK off; anything else is a note, so `/afk all back all` sets the note "back all" everywhere and `/afk back around 3` sets the note "back around 3". Running a command again replaces the note; `/afk all` with no text removes it everywhere. A conversation's own `/afk` note wins over the `all` note. `all` and `back` are case-insensitive.
 
-No form starts a model turn. Each leaves a confirmation in the conversation it was run in, collapsed under Desktop's Updates heading as `AFK on`, `AFK off`, `AFK on everywhere` or `AFK off everywhere`. The model in that conversation also sees it.
+No command or form answer starts a model turn. Each change leaves a confirmation in the conversation it was run in, collapsed under Desktop's Updates heading as `AFK on`, `AFK off`, `AFK on everywhere` or `AFK off everywhere`. The model in that conversation also sees it.
 
 ## What agents are told
 
@@ -31,7 +32,7 @@ The note clause is left out when there was no note. The [page tool](../page/READ
 
 The notice is the session's instruction entry under key `afk`. V2 appends a change to it as a system update at the next step, leaving earlier messages and the tool list unchanged, as with the [machine-load notices](../machine-guard/machine-load/README.md). The `prompt` hook is awaited, so a prompt carries the current notice on its own request. The `context` hook starts reconciliation without awaiting it, and the awaited tool `execute.after` hook covers the next boundary. A plugin instance caches what each session was told; after a restart, the entry already in the session says so.
 
-AFK is off everywhere while the state file is absent. Otherwise it holds `{"all": {"note": "..."}, "sessions": {"<sessionID>": {"note": "..."} or "back"}}`, written atomically; `all` and each `note` are optional. Turning AFK off everywhere, or removing the last per-conversation entry while `all` is off, deletes the file. Per-conversation entries for deleted conversations stay until `/afk all` or `/afk back all` clears them. The file is read fresh at every step, so every project's copy of the plugin and every service process agree, and the setting survives a restart. A malformed file, including the earlier single-scope format, is an error rather than a guess at the state: affected sessions are not updated, the plugin warns once per session, and per-conversation commands fail. `/afk all` and `/afk back all` replace the file without reading it, so either one recovers. Commands in one service process are applied one at a time so simultaneous commands from two chats keep both entries; commands from separate service processes are not coordinated.
+AFK is off everywhere while the state file is absent. Otherwise it holds `{"all": {"note": "..."}, "sessions": {"<sessionID>": {"note": "..."} or "back"}}`, written atomically; `all` and each `note` are optional. Turning AFK off everywhere, or removing the last per-conversation entry while `all` is off, deletes the file. Per-conversation entries for deleted conversations stay until `/afk all` or `/afk back all` clears them. The file is read fresh at every step, so every project's copy of the plugin and every service process agree, and the setting survives a restart. A malformed file, including the earlier single-scope format, is an error rather than a guess at the state: affected sessions are not updated, the plugin warns once per session, and per-conversation commands fail. The `/afk` form still opens and offers the two choices that recover. `/afk all` and `/afk back all` replace the file without reading it, so either one recovers. Commands in one service process are applied one at a time so simultaneous commands from two chats keep both entries; commands from separate service processes are not coordinated.
 
 Instruction entries persist in sessions. Removing the plugin while AFK leaves the away notice in conversations that saw it; run `/afk back all` and let them take a step before removing it.
 

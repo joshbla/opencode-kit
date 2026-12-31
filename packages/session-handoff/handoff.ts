@@ -57,6 +57,12 @@ export function opening(note: string, previous: string): string {
   return `${HANDOFF_OPENING_PREFIX}\n\n${body}\n\nPrevious session ID: ${previous}`
 }
 
+/** Whether this chat can set the chain's allowance: only the latest one, and not after it has handed off. */
+function holdsChain(chain: Chain, id: string): boolean {
+  const current = chain.sessions.at(-1)!
+  return current.sessionID === id && (current.state === "active" || (current.state === "failed" && current.successor === undefined))
+}
+
 // All instances in this server serialize chain transitions. Durable records
 // survive reload; no counts or telemetry are inserted into agent context.
 const key = Symbol.for("local.session-handoff.lock")
@@ -120,7 +126,7 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
       } else {
         if (found === undefined) found = { key: `${prefix}${id}`, chain: { version: 1, enabled: true, remaining: action, used: 0, sessions: [{ sessionID: id, children: [], running: [], peakConcurrency: 0, state: "active" }] } }
         const current = found.chain.sessions.at(-1)!
-        if (current.sessionID !== id || (current.state !== "active" && !(current.state === "failed" && current.successor === undefined))) throw new Error("Enable handoffs in the current successor chat.")
+        if (!holdsChain(found.chain, id)) throw new Error("Enable handoffs in the current successor chat.")
         current.state = "active"
         found.chain.enabled = true
         found.chain.remaining = action
@@ -131,6 +137,17 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
       await ctx.session.instructions.entry.put({ sessionID: current.sessionID as ID, key: "session-handoff", value: found.chain.enabled ? enabledNote : "Session handoff is disabled by the user." })
       return found.chain.enabled ? `Handoff enabled: ${found.chain.remaining} further handoffs allowed.` : "Handoff stopped."
     })
+  }
+  /** What the command's form shows: the status without its history, and whether this chat can change the allowance. */
+  async function overview(id: string): Promise<{ configurable: boolean; enabled: boolean; text: string }> {
+    const session = await ctx.session.get({ sessionID: id as ID })
+    const found = await find(id)
+    if (found === undefined) return { configurable: session.parentID === undefined, enabled: false, text: "Handoff is off." }
+    return {
+      configurable: session.parentID === undefined && holdsChain(found.chain, id),
+      enabled: found.chain.enabled,
+      text: summary({ ...found.chain, sessions: [] }),
+    }
   }
   /** Read before anything irreversible. A chat that never turned compaction on has no instruction entry, so its handoff never calls that plugin. */
   async function usesCompaction(id: string): Promise<boolean> {
@@ -279,5 +296,5 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
     if (found === undefined) return false
     return found.chain.sessions.some(item => item.sessionID === id && item.state === "completed")
   }
-  return { find, command, transfer, observe, prompted, shouldStop }
+  return { find, command, overview, transfer, observe, prompted, shouldStop }
 }
