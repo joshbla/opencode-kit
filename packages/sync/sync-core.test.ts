@@ -265,6 +265,22 @@ test("the surface follows the installed app or graphical session", () => {
   assert.equal(surface("darwin", {}, true), "desktop")
   assert.equal(surface("darwin", {}), "headless")
   assert.equal(surface("win32", { LocalAppData: "C:\\Local" }, true), "desktop")
+  assert.equal(
+    detectSurface({
+      platform: "win32",
+      env: { LocalAppData: "C:\\Local" },
+      appExists: candidate => candidate === "C:\\Local\\Programs\\@opencode-aidesktop\\opencode-desktop.exe",
+    }),
+    "desktop",
+  )
+  assert.equal(
+    detectSurface({
+      platform: "win32",
+      env: { LocalAppData: "C:\\Local" },
+      appExists: candidate => candidate === "C:\\Local\\Programs\\@opencode-aidesktop\\OpenCode.exe",
+    }),
+    "desktop",
+  )
   assert.equal(surface("win32", {}, true), "headless")
   assert.equal(surface("linux", { DISPLAY: ":0" }), "desktop")
   assert.equal(surface("linux", { DISPLAY: ":0", SSH_CONNECTION: "x" }), "headless")

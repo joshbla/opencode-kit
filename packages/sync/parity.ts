@@ -38,7 +38,10 @@ const objectOf = (value: unknown): Json => isObject(value) ? value : {}
 const listOf = (value: unknown): readonly unknown[] => Array.isArray(value) ? value : []
 const unionKeys = (a: Json, b: Json) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
 const baseName = (path: string) => path.split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd|bat|com)$/i, "")
-const isAbsolutePath = (value: string) => /^(?:\/|[A-Za-z]:[\\/])/.test(value)
+const isWindowsDrivePath = (value: string) => /^[A-Za-z]:[\\/]/.test(value)
+const isWindowsUncPath = (value: string) => /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(value)
+const isWindowsAbsolutePath = (value: string) => isWindowsDrivePath(value) || isWindowsUncPath(value)
+const isAbsolutePath = (value: string) => value.startsWith("/") || isWindowsAbsolutePath(value)
 
 /** Shows only harmless scalars, since a configuration can hold a key written out in full. */
 function show(value: unknown): string {
@@ -107,7 +110,7 @@ function normalizer(config: Json, checkoutPaths: boolean, pluginPaths: PluginPat
       const next = forward[at + root.length]
       if (at !== -1 && (next === undefined || next === "/")) return `${forward.slice(0, at)}<checkout>${forward.slice(at + root.length)}`
     }
-    return result
+    return isWindowsAbsolutePath(result) ? forward : result
   }
   const visit = (value: unknown): unknown => typeof value === "string" ? text(value)
     : Array.isArray(value) ? value.map(visit)
@@ -425,7 +428,19 @@ function compareServers(existing: Json, compiled: Json, same: Same, note: Note):
       const [was, is] = [old.definition[key], now.definition[key]]
       if (same(was, is)) continue
       const [first, ...rest] = listOf(was)
-      const [program, ...args] = listOf(is)
+      const rawNow = listOf(is)
+      const isSafeCmdBatchWrapper =
+        rawNow.length >= 5 &&
+        rawNow[0] === "cmd.exe" &&
+        rawNow[1] === "/d" &&
+        rawNow[2] === "/v:off" &&
+        rawNow[3] === "/c" &&
+        typeof rawNow[4] === "string" &&
+        isWindowsAbsolutePath(rawNow[4]) &&
+        /\.(?:cmd|bat)$/i.test(rawNow[4]) &&
+        !/["%!*?&|<>^()\x00-\x1f]/.test(rawNow[4]) &&
+        rawNow.slice(5).every(arg => typeof arg === "string" && /^[a-z0-9@_.,:/=-]+$/i.test(arg))
+      const [program, ...args] = isSafeCmdBatchWrapper ? rawNow.slice(4) : rawNow
       if (key === "command" && typeof first === "string" && typeof program === "string" && !/[\\/]/.test(first) && isAbsolutePath(program) && baseName(program) === baseName(first) && same(rest, args)) {
         report("upgrade", `${first} is now an absolute path`)
       } else report("discrepancy", `${key} differs`)

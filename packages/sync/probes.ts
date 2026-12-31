@@ -90,7 +90,9 @@ export function detectSurface(options: { readonly platform?: NodeJS.Platform; re
   if (platform === "darwin") return appExists("/Applications/OpenCode.app") ? "desktop" : "headless"
   if (platform === "win32") {
     const local = variable(env, "LOCALAPPDATA", platform)
-    return local !== undefined && appExists(win32.join(local, "Programs", "@opencode-aidesktop", "OpenCode.exe")) ? "desktop" : "headless"
+    if (local === undefined) return "headless"
+    const dir = win32.join(local, "Programs", "@opencode-aidesktop")
+    return appExists(win32.join(dir, "opencode-desktop.exe")) || appExists(win32.join(dir, "OpenCode.exe")) ? "desktop" : "headless"
   }
   const set = (name: string) => env[name] !== undefined && env[name] !== ""
   return (set("DISPLAY") || set("WAYLAND_DISPLAY")) && !set("SSH_CONNECTION") && !set("SSH_TTY") ? "desktop" : "headless"

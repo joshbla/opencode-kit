@@ -1087,3 +1087,64 @@ test("compareConfigParity rejects provider policies with differing wildcard or n
   }
   assert.equal(compareConfigParity(badPolicy, badPolicy).parityOk, false)
 })
+
+test("compareConfigParity normalizes Windows slash styles and cmd.exe batch-wrapped MCP commands", () => {
+  const existing = {
+    ...denyAllPolicies,
+    plugins: [
+      { package: "file:///C:/Users/alice/repo/plugins/v2/afk", options: { stateFile: "C:/Users/alice/.local/state/opencode/afk.json" } },
+    ],
+    mcp: {
+      servers: {
+        firecrawl: { type: "local", command: ["npx", "-y", "firecrawl-mcp"], disabled: false },
+      },
+    },
+  }
+  const compiled = {
+    ...denyAllPolicies,
+    plugin: [
+      ["file:///C:/Users/alice/repo/.toolkit/packages/afk", { stateFile: "C:\\Users\\alice\\.local\\state\\opencode\\afk.json" }],
+    ],
+    mcp: {
+      firecrawl: {
+        type: "local",
+        command: ["cmd.exe", "/d", "/v:off", "/c", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "firecrawl-mcp"],
+        enabled: true,
+      },
+    },
+  }
+  const report = compareConfigParity(existing, compiled)
+  assert.equal(report.parityOk, true, JSON.stringify(report.discrepancies, null, 2))
+  assert.ok(report.intentionalUpgrades.some(item => item.section === "mcp" && item.key === "firecrawl"))
+
+  // Arbitrary cmd.exe commands, non-cmd.exe wrappers, unsafe args, or POSIX paths are NOT treated as upgrades.
+  for (const command of [
+    ["cmd.exe", "/d", "/v:off", "/c", "C:\\Windows\\System32\\npx.exe", "-y", "firecrawl-mcp"],
+    ["cmd.bat", "/d", "/v:off", "/c", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "firecrawl-mcp"],
+    ["C:\\evil\\cmd.exe", "/d", "/v:off", "/c", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "firecrawl-mcp"],
+    ["cmd.exe", "/d", "/v:off", "/c", "/usr/local/bin/npx.cmd", "-y", "firecrawl-mcp"],
+    ["cmd.exe", "/d", "/v:off", "/c", "C:\\Program Files\\nodejs\\npx.cmd", "-y", "firecrawl-mcp&calc"],
+  ]) {
+    assert.equal(
+      compareConfigParity(existing, {
+        ...compiled,
+        mcp: { firecrawl: { type: "local", command, enabled: true } },
+      }).parityOk,
+      false,
+      `expected discrepancy for ${JSON.stringify(command)}`,
+    )
+  }
+
+  // UNC Windows paths normalize slashes, while POSIX paths with literal backslashes do NOT falsely match.
+  const uncMatch = compareConfigParity(
+    { ...denyAllPolicies, plugins: [{ package: "file:///C:/repo/plugins/v2/afk", options: { stateFile: "//fileserver/share/afk.json" } }] },
+    { ...denyAllPolicies, plugin: [["file:///C:/repo/.toolkit/packages/afk", { stateFile: "\\\\fileserver\\share\\afk.json" }]] },
+  )
+  assert.equal(uncMatch.parityOk, true, JSON.stringify(uncMatch.discrepancies))
+
+  const posixBackslash = compareConfigParity(
+    { ...denyAllPolicies, plugins: [{ package: "file:///srv/repo/plugins/v2/afk", options: { stateFile: "/tmp/a\\b" } }] },
+    { ...denyAllPolicies, plugin: [["file:///srv/repo/.toolkit/packages/afk", { stateFile: "/tmp/a/b" }]] },
+  )
+  assert.equal(posixBackslash.parityOk, false)
+})
