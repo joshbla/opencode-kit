@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "../../.tsbuild/orchestration"
+  },
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/gui/**"
+  ],
+  "references": [
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../elapsed-time"
+    }
+  ]
+}

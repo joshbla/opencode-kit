@@ -1,0 +1,32 @@
+{
+  "name": "@opencode-kit/pdf-text",
+  "version": "0.0.0",
+  "description": "Command that prints PDF metadata and the text of selected pages.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/pdf-text"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./cli": "./cli.ts"
+  },
+  "bin": {
+    "pdf-text": "./cli.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {}
+}

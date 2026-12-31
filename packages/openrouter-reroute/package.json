@@ -1,0 +1,31 @@
+{
+  "name": "@opencode-kit/openrouter-reroute",
+  "version": "0.0.0",
+  "description": "OpenCode plugin that adds /reroute to give an OpenRouter conversation a fresh upstream provider choice.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/openrouter-reroute"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0"
+  }
+}

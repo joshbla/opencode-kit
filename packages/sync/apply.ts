@@ -1,0 +1,3202 @@
+// 7-step fail-closed declarative machine reconciler for oc-sync.
+// Handles git preflight (+ post-FF CLI re-entry), schema migrations, host validation,
+// pure compilation, staged validation + isolated non-secret model-load check, automatic
+// private pre-cutover backups, content-hashed reconciliation (including removed-artifact
+// cleanup via shared removeManagedArtifact), atomic private swaps, and direct-HTTP
+// busy-session-safe activation.
+
+import { spawn, spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import {
+  accessSync,
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readlinkSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path"
+import { fileURLToPath } from "node:url"
+import { isDeepStrictEqual } from "node:util"
+import {
+  defaultOverrideTarget,
+  diffOverride,
+  installContextGauge,
+  OVERRIDE_MARKER_FILE,
+  removeContextGauge,
+  type InstallMarkerOptions,
+} from "@opencode-kit/context-gauge/installer"
+import { detectHost as defaultDetectHost, type HostInfo } from "@opencode-kit/core/compat"
+import {
+  extendPluginPaths,
+  isLegacyPluginUrl,
+  parsePluginLocation,
+  pluginDir,
+  type PluginPathMap,
+} from "@opencode-kit/core/plugin-paths"
+import {
+  CompileError,
+  compileMachineConfig,
+  machinePaths,
+  parseJsonc,
+  type CompiledMachine,
+  type CompileProbes,
+  type MachineManifest,
+} from "./engine/index.ts"
+import { isolatedEnvironment } from "@opencode-kit/v2-harness/isolation"
+import {
+  checkCliShims,
+  defaultBinDir,
+  installCliShims,
+  listCliShims,
+  SHIM_MARKER_SUFFIX,
+  uninstallCliShims,
+  type CliShimDefinition,
+  type CliShimId,
+} from "./cli-shims.ts"
+import {
+  backupUnmanagedInstructionFiles,
+  buildSyncInstructions,
+  reconcileInstructions,
+  renderInstructionReceipt,
+  type ReconcileInstructionsResult,
+  type SyncInstructionsBuild,
+} from "./instructions.ts"
+import {
+  buildNativeHelpers,
+  checkNativeHelpers,
+  NATIVE_HELPER_IDS,
+  type NativeHelperId,
+} from "./native-helpers.ts"
+import {
+  checkSkills,
+  hashDirectory,
+  syncSkills,
+  uninstallSkills,
+} from "./skills.ts"
+import {
+  verifyWorkspaceLinks as defaultVerifyWorkspaceLinks,
+  type WorkspaceLinksVerification,
+} from "./workspace-links.ts"
+import {
+  EXIT_ERROR,
+  EXIT_MIGRATION_REQUIRED,
+  EXIT_OK,
+  isOverrideDriftError,
+  migrateMachineManifest,
+} from "./migrations.ts"
+import {
+  createHostProbes,
+  probeLiveService,
+  redactDiagnosticText,
+  type LiveServiceStatus,
+  type ProbeLiveServiceOptions,
+} from "./probes.ts"
+import {
+  assertPathOutsideSecrets,
+  assertSafeBackupDir,
+  atomicWriteFile,
+  createPrivateBackup,
+  machineManifestPath,
+  readSafeTextFile,
+  readSyncState,
+  sha256SafeFile,
+  sha256Text,
+  SYNC_STATE_SCHEMA_VERSION,
+  SyncStateSchemaVersionError,
+  writeSyncState,
+  type ActivationLevel,
+  type BackupRecord,
+  type ManagedArtifact,
+  type PendingRestart,
+  type SyncHashes,
+  type SyncState,
+} from "./state.ts"
+import {
+  patchesOf,
+  resolveToolkitDir,
+  type PatchApplyResult,
+  type PatchCheckResult,
+  type SiteStockLauncher,
+  type SyncSite,
+} from "./site.ts"
+import { removeManagedArtifact, type RemoveArtifactContext } from "./uninstall.ts"
+
+export type GitCommandResult = {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+export type CommandOutcome = {
+  readonly ok: boolean
+  readonly detail: string
+}
+
+export type NativeBinaryResolution =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly reason: string }
+
+export type ApplyDependencies = {
+  readonly runGit?: (args: readonly string[], cwd: string) => GitCommandResult | Promise<GitCommandResult>
+  readonly reexecUpdatedCli?: (options: {
+    readonly checkoutDir: string
+    readonly argv: readonly string[]
+    readonly env: NodeJS.ProcessEnv
+  }) => Promise<ApplyResult> | ApplyResult
+  readonly runNpmInstall?: (checkoutDir: string) => CommandOutcome | Promise<CommandOutcome>
+  readonly verifyWorkspaceLinks?: (checkoutDir: string) => WorkspaceLinksVerification
+  readonly applyPatches?: (root: string) => PatchApplyResult
+  readonly checkPatches?: (root: string) => PatchCheckResult
+  readonly buildHelpers?: typeof buildNativeHelpers
+  readonly checkHelpers?: typeof checkNativeHelpers
+  readonly installShims?: typeof installCliShims
+  readonly uninstallShims?: typeof uninstallCliShims
+  readonly syncSkills?: typeof syncSkills
+  readonly uninstallSkills?: typeof uninstallSkills
+  readonly diffDesktopOverride?: (
+    sourceDir: string,
+    targetDir: string,
+    options?: InstallMarkerOptions,
+  ) => Omit<ReturnType<typeof diffOverride>, "legacyMarker"> & { readonly legacyMarker?: boolean }
+  readonly installDesktopOverride?: (options: {
+    repository: string
+    sourceDir: string
+    targetDir: string
+    allowWorktree?: boolean
+    openCodeVersion?: string
+    legacyMarkers?: readonly string[]
+    allowLegacyChanges?: boolean
+  }) => string
+  readonly removeDesktopOverride?: typeof removeContextGauge
+  readonly verifyModelLoad?: (options: {
+    configPath: string
+    configDir: string
+    opencodeBin: string
+  }) => CommandOutcome | Promise<CommandOutcome>
+  readonly probeService?: (options: ProbeLiveServiceOptions) => Promise<LiveServiceStatus>
+  readonly restartService?: (options: {
+    checkoutDir: string
+    opencodeBin?: string
+    env?: NodeJS.ProcessEnv
+    service: LiveServiceStatus
+  }) => CommandOutcome | Promise<CommandOutcome>
+  readonly touchConfig?: (configPath: string) => void
+  readonly detectHost?: typeof defaultDetectHost
+  readonly detectOpencodeVersion?: (checkoutDir: string) => string | null
+}
+
+export type ApplyOptions = {
+  readonly site: SyncSite
+  readonly checkoutDir: string
+  readonly configDir: string
+  readonly hostHomeDir?: string
+  readonly dryRun?: boolean
+  readonly hotOnly?: boolean
+  readonly restart?: boolean
+  readonly nonInteractive?: boolean
+  readonly noGit?: boolean
+  readonly skipModelCheck?: boolean
+  /** Strictly for synthetic cross-platform unit tests. */
+  readonly allowCrossHost?: boolean
+  /** True when `scripts/oc-sync.ts` already ran `npm install --ignore-scripts` during workspace-link bootstrap. */
+  readonly bootstrapNpmInstalled?: boolean
+  /** Pre-bootstrap `package-lock.json` sha256 passed by `scripts/oc-sync.ts` for drift verification. */
+  readonly bootstrapLockfileHash?: string | null
+  readonly binDir?: string
+  readonly probes?: CompileProbes
+  readonly deps?: ApplyDependencies
+}
+
+export type ApplyStep = {
+  readonly name: string
+  readonly status: "ok" | "changed" | "planned" | "skipped" | "failed"
+  readonly detail: string
+}
+
+export type ApplyBackup = BackupRecord
+
+export type ApplyResult = {
+  readonly ok: boolean
+  readonly exitCode: 0 | 1 | 2
+  readonly dryRun: boolean
+  readonly activation: ActivationLevel
+  readonly pendingRestart: PendingRestart | null
+  readonly backups: readonly ApplyBackup[]
+  readonly steps: readonly ApplyStep[]
+  readonly errors: readonly string[]
+  readonly guidance: readonly string[]
+  readonly newOptionalPacks: readonly string[]
+  readonly state: SyncState | null
+}
+
+const EXPECTED_SCHEMA_URL = "https://opencode.ai/config.json"
+const EXPECTED_FIRST_POLICY = { action: "provider.use", resource: "*", effect: "deny" } as const
+const SECRET_OPTION_KEYS = new Set(["secretFile", "appTokenFile", "userKeyFile"])
+const SERVICE_RESTART_TIMEOUT_MS = 30_000
+const MODEL_CHECK_TIMEOUT_MS = 30_000
+const MODEL_CHECK_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+/** Plugin options naming files or directories a plugin writes, or a running service or account login it would reach. */
+const LIVE_STATE_OPTION_KEYS = new Set([
+  "bridgeDirectory",
+  "directory",
+  "log",
+  "logDirectory",
+  "outputDir",
+  "registrationFile",
+  "stateDir",
+  "stateFile",
+  "transcripts",
+])
+const MAX_DIAGNOSTIC_SUMMARY_CHARS = 240
+const MAX_MODEL_CHECK_DETAIL_CHARS = 800
+const MAX_SHIM_INSPECT_BYTES = 64 * 1024
+const MACOS_STOCK_APP = "/Applications/OpenCode.app"
+const LOCAL_PACKAGE_BIN = /(?:^|[\\/])(?:node_modules[\\/]\.bin|node-gyp-bin)[\\/]?$/i
+const BUSY_DEFER_SEGMENT_RE = /^Deferred because \d+ active session\(s\) are busy\.$/
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isInsideOrEqual(parentDir: string, candidatePath: string): boolean {
+  const rel = relative(parentDir, candidatePath)
+  if (rel === "") return true
+  return !rel.startsWith("..") && !isAbsolute(rel)
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+  const resolvedA = resolve(a)
+  const resolvedB = resolve(b)
+  if (resolvedA === resolvedB) return true
+  try {
+    return realpathSync(resolvedA) === realpathSync(resolvedB)
+  } catch {
+    return false
+  }
+}
+
+function isRegularFile(filePath: string): boolean {
+  const st = lstatSync(filePath, { throwIfNoEntry: false })
+  return st !== undefined && !st.isSymbolicLink() && st.isFile()
+}
+
+function isInsideSecretsDir(candidatePath: string, configDir: string): boolean {
+  const lexicalSecrets = resolve(configDir, "secrets")
+  const resolvedCandidate = resolve(candidatePath)
+  if (isInsideOrEqual(lexicalSecrets, resolvedCandidate)) return true
+  try {
+    const realSecrets = existsSync(lexicalSecrets) ? realpathSync(lexicalSecrets) : lexicalSecrets
+    if (isInsideOrEqual(realSecrets, resolvedCandidate)) return true
+    if (existsSync(resolvedCandidate)) {
+      const realCandidate = realpathSync(resolvedCandidate)
+      if (isInsideOrEqual(lexicalSecrets, realCandidate) || isInsideOrEqual(realSecrets, realCandidate)) {
+        return true
+      }
+    }
+  } catch {
+    // Fall back to lexical check above.
+  }
+  return false
+}
+
+function capRedactedSingleLine(text: string, maxChars: number = MAX_DIAGNOSTIC_SUMMARY_CHARS): string {
+  const redacted = redactDiagnosticText(text)
+  const singleLine = redacted.replace(/\s+/g, " ").trim()
+  if (singleLine.length <= maxChars) return singleLine
+  return `${singleLine.slice(0, Math.max(0, maxChars - 3))}...`
+}
+
+function summarizeSubprocessFailure(result: {
+  readonly status: number | null
+  readonly signal: NodeJS.Signals | null
+  readonly stderr: string | null | undefined
+  readonly stdout: string | null | undefined
+}): string {
+  const codeLabel =
+    result.signal !== null
+      ? `signal ${result.signal}`
+      : `exit ${result.status !== null ? result.status : "unknown"}`
+  const rawStderr = (result.stderr ?? "").trim()
+  const rawStdout = (result.stdout ?? "").trim()
+  const rawSource = rawStderr.length > 0 ? rawStderr : rawStdout
+  if (rawSource.length === 0) return codeLabel
+  const summary = capRedactedSingleLine(rawSource, MAX_DIAGNOSTIC_SUMMARY_CHARS)
+  return summary.length > 0 ? `${codeLabel}: ${summary}` : codeLabel
+}
+
+function readEnvVar(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  const key =
+    platform === "win32"
+      ? Object.keys(env).find((candidate) => candidate.toUpperCase() === name.toUpperCase())
+      : name
+  const value = key === undefined ? undefined : env[key]
+  return value !== undefined && value.trim().length > 0 ? value : undefined
+}
+
+function readSmallTextFileForBinaryCheck(filePath: string, size: number): string | null {
+  if (size <= 0 || size >= MAX_SHIM_INSPECT_BYTES) return null
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, constants.O_RDONLY)
+    const st = fstatSync(fd)
+    if (!st.isFile() || st.size >= MAX_SHIM_INSPECT_BYTES) return null
+    const buf = Buffer.alloc(st.size)
+    let offset = 0
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset)
+      if (n === 0) break
+      offset += n
+    }
+    const slice = buf.subarray(0, offset)
+    // Native ELF/Mach-O/PE binaries contain NUL bytes; shell/batch wrappers are text.
+    if (slice.includes(0)) return null
+    return slice.toString("utf8")
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+function isStockLauncherPath(
+  filePath: string,
+  checkoutDir: string,
+  stockLauncher?: SiteStockLauncher,
+): boolean {
+  const relPath = stockLauncher?.scriptRelPath
+  if (relPath === undefined || relPath.trim() === "") return false
+  const normalizedRel = relPath.replaceAll("\\", "/").replace(/^\/+/, "")
+  const normalized = filePath.replaceAll("\\", "/")
+  if (normalized.endsWith(`/${normalizedRel}`)) return true
+  const checkoutLauncher = resolve(checkoutDir, ...normalizedRel.split("/"))
+  return sameResolvedPath(filePath, checkoutLauncher)
+}
+
+function inspectNativeBinaryCandidate(
+  candidatePath: string,
+  checkoutDir: string,
+  platform: NodeJS.Platform,
+  stockLauncher?: SiteStockLauncher,
+): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly isShim: boolean; readonly reason: string } {
+  const trimmed = candidatePath.trim()
+  if (trimmed.length === 0) {
+    return { ok: false, isShim: false, reason: "Candidate OpenCode binary path is empty." }
+  }
+
+  const lst = lstatSync(trimmed, { throwIfNoEntry: false })
+  if (lst === undefined) {
+    return { ok: false, isShim: false, reason: `OpenCode binary not found at ${trimmed}.` }
+  }
+
+  if (/\.(?:cmd|ps1)$/i.test(trimmed)) {
+    return {
+      ok: false,
+      isShim: true,
+      reason: `Refusing script wrapper ${trimmed} (.cmd/.ps1); a real native opencode binary is required (not the XDG-stripping shim).`,
+    }
+  }
+
+  if (lst.isSymbolicLink()) {
+    let resolvedLink: string | undefined
+    try {
+      const rawTarget = readlinkSync(trimmed)
+      resolvedLink = resolve(dirname(trimmed), rawTarget)
+    } catch {
+      resolvedLink = undefined
+    }
+    let realTarget: string | undefined
+    try {
+      realTarget = realpathSync(trimmed)
+    } catch {
+      realTarget = undefined
+    }
+    for (const target of [resolvedLink, realTarget]) {
+      if (target === undefined) continue
+      if (/\.(?:cmd|ps1)$/i.test(target) || isStockLauncherPath(target, checkoutDir, stockLauncher)) {
+        return {
+          ok: false,
+          isShim: true,
+          reason: `Refusing symlink ${trimmed} pointing to launcher/wrapper ${target}; a real native opencode binary is required (not the XDG-stripping shim).`,
+        }
+      }
+    }
+  }
+
+  const st = statSync(trimmed, { throwIfNoEntry: false })
+  if (st === undefined || !st.isFile()) {
+    return { ok: false, isShim: false, reason: `Candidate OpenCode binary at ${trimmed} is not a regular file.` }
+  }
+
+  if (platform !== "win32") {
+    try {
+      accessSync(trimmed, constants.X_OK)
+    } catch {
+      return { ok: false, isShim: false, reason: `Candidate OpenCode binary at ${trimmed} is not executable.` }
+    }
+  }
+
+  if (st.size < MAX_SHIM_INSPECT_BYTES) {
+    const text = readSmallTextFileForBinaryCheck(trimmed, st.size)
+    if (text !== null) {
+      const relPath = stockLauncher?.scriptRelPath?.replaceAll("\\", "/").replace(/^\/+/, "")
+      const matchesStockLauncher =
+        stockLauncher?.isKnown(text, checkoutDir) === true ||
+        stockLauncher?.matchesScriptContent?.(text, checkoutDir) === true ||
+        (relPath !== undefined && relPath.length > 0 && text.replaceAll("\\", "/").includes(relPath))
+      if (
+        matchesStockLauncher ||
+        text.includes("opencode-cli-shim") ||
+        text.includes("stockEnvironment") ||
+        text.includes(SHIM_MARKER_SUFFIX)
+      ) {
+        return {
+          ok: false,
+          isShim: true,
+          reason: `Refusing XDG-stripping launcher or CLI shim at ${trimmed}; a real native opencode binary is required (not the XDG-stripping shim).`,
+        }
+      }
+    }
+  }
+
+  return { ok: true, path: trimmed }
+}
+
+/**
+ * Resolves a real native `opencode` binary (never accepting XDG-stripping launchers or CLI shims).
+ * Shared by `verifyIsolatedModelLoad`, `defaultRestartService`, `applyMachine`, and `doctor --smoke`.
+ */
+export function resolveNativeOpencodeBinary(
+  checkoutDir: string,
+  options?: {
+    readonly platform?: NodeJS.Platform
+    readonly env?: NodeJS.ProcessEnv
+    readonly probePath?: string
+    readonly detectHost?: typeof defaultDetectHost
+    readonly stockLauncher?: SiteStockLauncher
+  },
+): NativeBinaryResolution {
+  const platform = options?.platform ?? process.platform
+  const env = options?.env ?? process.env
+  const resolvedCheckout = resolve(checkoutDir)
+  const stockLauncher = options?.stockLauncher
+
+  if (options?.probePath !== undefined) {
+    const verdict = inspectNativeBinaryCandidate(options.probePath, resolvedCheckout, platform, stockLauncher)
+    return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
+  }
+
+  if (options?.detectHost !== undefined) {
+    let hostInfo: HostInfo
+    try {
+      hostInfo = options.detectHost({ root: resolvedCheckout, platform, env })
+    } catch (error) {
+      return { ok: false, reason: `Host binary detection failed: ${messageOf(error)}` }
+    }
+    if (hostInfo.binary.status !== "found") {
+      return { ok: false, reason: hostInfo.binary.reason }
+    }
+    const verdict = inspectNativeBinaryCandidate(hostInfo.binary.path, resolvedCheckout, platform, stockLauncher)
+    return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
+  }
+
+  const testBinary = readEnvVar(env, "V2_TEST_BINARY_PATH", platform)
+  if (testBinary !== undefined) {
+    const verdict = inspectNativeBinaryCandidate(testBinary, resolvedCheckout, platform, stockLauncher)
+    return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
+  }
+
+  const rejectedShims: string[] = []
+  const seenCandidates = new Set<string>()
+  const tryCandidate = (candidate: string): NativeBinaryResolution | null => {
+    const key = resolve(candidate)
+    if (seenCandidates.has(key)) return null
+    seenCandidates.add(key)
+    const verdict = inspectNativeBinaryCandidate(candidate, resolvedCheckout, platform, stockLauncher)
+    if (verdict.ok) return { ok: true, path: verdict.path }
+    if (verdict.isShim) rejectedShims.push(candidate)
+    return null
+  }
+
+  // On macOS, check the stock Desktop app's native CLI binary FIRST before detectHost()/PATH.
+  if (platform === "darwin") {
+    const appRoot = readEnvVar(env, "V2_TEST_APP_PATH", platform) ?? MACOS_STOCK_APP
+    for (const relBinary of [
+      join("Contents", "MacOS", "opencode-cli"),
+      join("Contents", "Resources", "opencode-cli"),
+    ]) {
+      const found = tryCandidate(join(appRoot, relBinary))
+      if (found !== null) return found
+    }
+  }
+
+  // Next consult host detection (still validating it is not an XDG-stripping shim).
+  try {
+    const hostInfo = defaultDetectHost({ root: resolvedCheckout, platform, env })
+    if (hostInfo.binary.status === "found") {
+      const found = tryCandidate(hostInfo.binary.path)
+      if (found !== null) return found
+    }
+  } catch {
+    // Continue to PATH scan below.
+  }
+
+  // Walk PATH entries so a real native binary later on PATH can still be found if a shim shadows it.
+  const pathOps = platform === "win32" ? win32 : posix
+  const pathValue = readEnvVar(env, "PATH", platform)
+  const names =
+    platform === "win32"
+      ? ["opencode-cli.exe", "opencode.exe", "opencode-cli.cmd", "opencode.cmd"]
+      : ["opencode-cli", "opencode"]
+  if (pathValue !== undefined) {
+    const dirs = pathValue
+      .split(pathOps.delimiter)
+      .map((dir) => (platform === "win32" ? dir.trim().replace(/^"(.*)"$/, "$1") : dir))
+      .filter((dir) => pathOps.isAbsolute(dir) && !LOCAL_PACKAGE_BIN.test(dir))
+    for (const dir of dirs) {
+      for (const name of names) {
+        const found = tryCandidate(pathOps.join(dir, name))
+        if (found !== null) return found
+      }
+    }
+  }
+
+  if (rejectedShims.length > 0) {
+    return {
+      ok: false,
+      reason: `Only XDG-stripping launcher/CLI shim found (${rejectedShims.join(", ")}); a real native opencode binary is required (not the XDG-stripping shim).`,
+    }
+  }
+  return {
+    ok: false,
+    reason: "Native OpenCode binary not found on this host.",
+  }
+}
+
+/** Validates and deduplicates required CLI shim IDs, throwing on unknown IDs. */
+export function validateRequiredCliShimIds(
+  ids: readonly string[],
+  extraShims?: readonly CliShimDefinition[],
+): CliShimId[] {
+  const validIds = listCliShims(extraShims).map((entry) => entry.id)
+  const validSet = new Set<string>(validIds)
+  const unknown: string[] = []
+  const out: CliShimId[] = []
+  const seen = new Set<string>()
+  for (const raw of ids) {
+    if (!validSet.has(raw)) {
+      if (!unknown.includes(raw)) unknown.push(raw)
+      continue
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw)
+      out.push(raw as CliShimId)
+    }
+  }
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown required CLI shim id(s): ${unknown.join(", ")}. Valid ids: ${validIds.join(", ")}.`,
+    )
+  }
+  return out
+}
+
+/** Validates and deduplicates required native helper IDs, throwing on unknown IDs. */
+export function validateRequiredHelperIds(ids: readonly string[]): NativeHelperId[] {
+  const validSet = new Set<string>(NATIVE_HELPER_IDS)
+  const unknown: string[] = []
+  const out: NativeHelperId[] = []
+  const seen = new Set<string>()
+  for (const raw of ids) {
+    if (!validSet.has(raw)) {
+      if (!unknown.includes(raw)) unknown.push(raw)
+      continue
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw)
+      out.push(raw as NativeHelperId)
+    }
+  }
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown required native helper id(s): ${unknown.join(", ")}. Valid ids: ${NATIVE_HELPER_IDS.join(", ")}.`,
+    )
+  }
+  return out
+}
+
+function defaultRunGit(args: readonly string[], cwd: string): GitCommandResult {
+  const result = spawnSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  if (result.error !== undefined) {
+    return { exitCode: 1, stdout: "", stderr: result.error.message }
+  }
+  return {
+    exitCode: result.status === null ? 1 : result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  }
+}
+
+async function defaultReexecUpdatedCli(options: {
+  readonly checkoutDir: string
+  readonly argv: readonly string[]
+  readonly env: NodeJS.ProcessEnv
+}): Promise<ApplyResult> {
+  const { stdout, stderr, exitCode, spawnError } = await new Promise<{
+    stdout: string
+    stderr: string
+    exitCode: number
+    spawnError?: string
+  }>((resolvePromise) => {
+    const child = spawn(process.execPath, [...options.argv], {
+      cwd: options.checkoutDir,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let out = ""
+    let err = ""
+    child.stdout.setEncoding("utf8")
+    child.stderr.setEncoding("utf8")
+    child.stdout.on("data", (chunk: string) => {
+      out += chunk
+    })
+    child.stderr.on("data", (chunk: string) => {
+      err += chunk
+    })
+    child.on("error", (error) => {
+      resolvePromise({ stdout: out, stderr: err, exitCode: 1, spawnError: error.message })
+    })
+    child.on("close", (code, signal) => {
+      const resolvedCode = typeof code === "number" ? code : 1
+      const sigNote = signal !== null ? `terminated by signal ${signal}` : ""
+      resolvePromise({
+        stdout: out,
+        stderr: sigNote.length > 0 ? `${err}\n${sigNote}`.trim() : err,
+        exitCode: resolvedCode,
+      })
+    })
+  })
+
+  if (spawnError !== undefined) {
+    throw new Error(`Failed to re-execute updated oc-sync CLI: ${capRedactedSingleLine(spawnError)}`)
+  }
+  const trimmed = stdout.trim()
+  if (trimmed.length === 0) {
+    const detail = capRedactedSingleLine(stderr.trim() || `exit ${exitCode}`)
+    throw new Error(`Updated oc-sync CLI produced empty stdout (${detail}).`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    throw new Error("Updated oc-sync CLI returned invalid JSON.")
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    Array.isArray(parsed) ||
+    typeof (parsed as Record<string, unknown>).ok !== "boolean" ||
+    !Array.isArray((parsed as Record<string, unknown>).steps)
+  ) {
+    throw new Error("Updated oc-sync CLI returned an unexpected ApplyResult shape.")
+  }
+  return parsed as ApplyResult
+}
+
+function defaultRunNpmInstall(checkoutDir: string): CommandOutcome {
+  // Never run `npm ci`: it deletes node_modules (including active runtime dependencies and local patches) mid-session.
+  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm"
+  const result = spawnSync(npmBin, ["install", "--ignore-scripts"], {
+    cwd: checkoutDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: process.platform === "win32",
+  })
+  if (result.error !== undefined) {
+    return {
+      ok: false,
+      detail: capRedactedSingleLine(`npm install --ignore-scripts failed to start: ${result.error.message}`),
+    }
+  }
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      detail: `npm install --ignore-scripts failed (${summarizeSubprocessFailure(result)})`,
+    }
+  }
+  return { ok: true, detail: "Ran in-place npm install --ignore-scripts." }
+}
+
+function isFilePathUnderSecrets(raw: string, configDir: string): boolean {
+  if (raw.startsWith("file://")) {
+    try {
+      const fsPath = fileURLToPath(raw)
+      return isInsideSecretsDir(fsPath, configDir)
+    } catch {
+      return false
+    }
+  }
+  if (isAbsolute(raw)) {
+    return isInsideSecretsDir(raw, configDir)
+  }
+  const normalized = raw.replaceAll("\\", "/")
+  return normalized.startsWith("secrets/") || normalized.includes("/secrets/")
+}
+
+/**
+ * Recursively sanitizes a parsed opencode.jsonc object so isolated validation never
+ * opens real secret files under `<configDir>/secrets/`, never touches live plugin state,
+ * a provider bridge or account logins, and never starts an MCP server.
+ */
+export function sanitizeConfigForIsolatedCheck(
+  value: unknown,
+  options: {
+    readonly configDir: string
+    readonly sandboxRoot: string
+    readonly dummySecretPath: string
+  },
+): unknown {
+  const { configDir, sandboxRoot, dummySecretPath } = options
+  const resolvedSandbox = resolve(sandboxRoot)
+
+  const rewriteString = (text: string, key?: string): string => {
+    let rewritten = text.replace(/\{file:[^}]*\}/g, `{file:${dummySecretPath}}`)
+    if (key !== undefined && SECRET_OPTION_KEYS.has(key)) {
+      if (!isAbsolute(rewritten) || !isInsideOrEqual(resolvedSandbox, resolve(rewritten))) {
+        return dummySecretPath
+      }
+      return rewritten
+    }
+    if (isFilePathUnderSecrets(rewritten, configDir)) {
+      return dummySecretPath
+    }
+    return rewritten
+  }
+
+  // One live path always maps to one sandbox path, so plugins that share a file still share it.
+  const redirected = new Map<string, string>()
+  const redirect = (livePath: string): string => {
+    const known = redirected.get(livePath)
+    if (known !== undefined) return known
+    const target = join(resolvedSandbox, "redirected", String(redirected.size), basename(livePath))
+    redirected.set(livePath, target)
+    return target
+  }
+
+  const walk = (node: unknown, inPlugins: boolean, key?: string): unknown => {
+    if (typeof node === "string") {
+      if (inPlugins && key !== undefined && LIVE_STATE_OPTION_KEYS.has(key) && isAbsolute(node)) return redirect(node)
+      return rewriteString(node, key)
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item, inPlugins))
+    }
+    if (isJsonObject(node)) {
+      return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, walk(v, inPlugins, k)]))
+    }
+    return node
+  }
+
+  if (!isJsonObject(value)) return walk(value, false)
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => {
+      const sanitized = walk(item, key === "plugin", key)
+      return [key, key === "mcp" ? disableMcpServers(sanitized) : sanitized]
+    }),
+  )
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+/** Direct `mcp` entries switch off with `enabled: false`; entries under `mcp.servers` with `disabled: true`. */
+function disableMcpServers(mcp: unknown): unknown {
+  if (!isJsonObject(mcp)) return mcp
+  const withFlag = (servers: Record<string, unknown>, flag: Record<string, boolean>) =>
+    Object.fromEntries(
+      Object.entries(servers).map(([id, server]) => [id, isJsonObject(server) ? { ...server, ...flag } : server]),
+    )
+  const { servers, ...direct } = mcp
+  return {
+    ...withFlag(direct, { enabled: false }),
+    ...(servers === undefined ? {} : { servers: isJsonObject(servers) ? withFlag(servers, { disabled: true }) : servers }),
+  }
+}
+
+const MODEL_CHECK_ALLOWED_ENV = new Set([
+  "PATH",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TZ",
+  "SHELL",
+  "USER",
+  "LOGNAME",
+  "USERNAME",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "NUMBER_OF_PROCESSORS",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
+])
+
+/**
+ * A complete disposable OpenCode runtime under `sandboxRoot`, in the layout the plugins' runtime-path checks
+ * requires, with its own home directory and only safe OS runtime variables inherited (no provider credentials,
+ * tokens, or OpenCode or provider session variables).
+ */
+function modelCheckEnvironment(baseEnv: NodeJS.ProcessEnv, sandboxRoot: string): NodeJS.ProcessEnv {
+  const inherited = Object.fromEntries(
+    Object.entries(baseEnv).filter(([key]) => MODEL_CHECK_ALLOWED_ENV.has(key.toUpperCase())),
+  )
+  const home = join(sandboxRoot, "home")
+  return {
+    ...isolatedEnvironment(inherited, sandboxRoot),
+    HOME: home,
+    USERPROFILE: home,
+    OPENCODE_DISABLE_MODELS_FETCH: "1",
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+  }
+}
+
+/** Links what the site's plugins read from the home directory while loading. */
+function linkHomePrerequisites(liveHome: string, sandboxHome: string, links: NonNullable<SyncSite["sandboxHomeLinks"]>): void {
+  for (const { segments, type } of links) {
+    const source = join(liveHome, ...segments)
+    // File links need extra rights on Windows.
+    if (!existsSync(source) || (type === "file" && process.platform === "win32")) continue
+    const target = join(sandboxHome, ...segments)
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+    symlinkSync(source, target, type === "directory" ? "junction" : type)
+  }
+}
+
+function configuredPlugins(config: unknown): readonly { readonly spec: string; readonly options: unknown }[] {
+  const plugins = isJsonObject(config) && Array.isArray(config.plugin) ? config.plugin : []
+  return plugins.flatMap((entry) => {
+    const [spec, options] = Array.isArray(entry) ? entry : [entry, undefined]
+    return typeof spec === "string" ? [{ spec, options }] : []
+  })
+}
+
+/** The environment of this machine's own service, without any configuration override inherited from the caller. */
+function buildServiceEnv(baseEnv: NodeJS.ProcessEnv, xdg: {
+  readonly configHome: string
+  readonly dataHome: string
+  readonly stateHome: string
+  readonly cacheHome: string
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  delete env.OPENCODE_CONFIG
+  delete env.OPENCODE_CONFIG_DIR
+  delete env.OPENCODE_CONFIG_CONTENT
+  env.XDG_CONFIG_HOME = xdg.configHome
+  env.XDG_DATA_HOME = xdg.dataHome
+  env.XDG_STATE_HOME = xdg.stateHome
+  env.XDG_CACHE_HOME = xdg.cacheHome
+  return env
+}
+
+/** What `opencode models --standalone --print-logs` shows went wrong; OpenCode itself exits 0 when a plugin fails. */
+function inspectModelCheckOutput(
+  config: unknown,
+  stdout: string,
+  stderr: string,
+  site: SyncSite,
+): { readonly problems: readonly string[]; readonly pluginCount: number; readonly modelCount: number } {
+  const problems: string[] = []
+  const lines = stderr.split(/\r?\n/)
+  const failures = new Set<string>()
+  for (const line of lines) {
+    if (!line.includes('"failed to load plugin"')) continue
+    const [, id = "unknown plugin"] = / (?:plugin\.id|target)=("[^"]*"|\S+)/.exec(line) ?? []
+    const [, cause = ""] = /cause="((?:[^"\\]|\\.)*)"/.exec(line) ?? []
+    failures.add(cause === "" ? `plugin ${id} failed to load` : `plugin ${id} failed to load: ${cause}`)
+  }
+  problems.push(...failures)
+
+  const plugins = configuredPlugins(config)
+  const started = lines.filter((line) => line.includes('"loading plugin"'))
+  for (const { spec } of plugins) {
+    if (!spec.startsWith("file:")) continue
+    if (!started.some((line) => line.includes(`entrypoint=${spec}/`))) problems.push(`plugin ${spec} was not loaded`)
+  }
+
+  const models = stdout.split(/\r?\n/).filter((line) => /^[^\s/]+\/\S+$/.test(line))
+  const expected = expectedModels(plugins, site)
+  for (const id of expected.providers) {
+    if (!models.some((model) => model.startsWith(`${id}/`))) problems.push(`provider ${id} has no models`)
+  }
+  const missing = expected.models.filter((model) => !models.includes(model))
+  if (missing.length > 0) problems.push(`missing model(s): ${missing.join(", ")}`)
+  return { problems, pluginCount: plugins.length, modelCount: models.length }
+}
+
+function expectedModels(plugins: ReturnType<typeof configuredPlugins>, site: SyncSite): {
+  readonly providers: readonly string[]
+  readonly models: readonly string[]
+} {
+  if (site.accounts?.expectedModels === undefined) return { providers: [], models: [] }
+  const pluginPaths = extendPluginPaths(site.pluginPaths)
+  const options = new Map<string, unknown>()
+  for (const plugin of plugins) {
+    const id = parsePluginLocation(plugin.spec, pluginPaths)?.pluginId
+    if (id !== undefined && !options.has(id)) options.set(id, plugin.options)
+  }
+  return site.accounts.expectedModels(options)
+}
+
+/**
+ * Validates a staged or live `opencode.jsonc` against the real native OpenCode binary
+ * inside a private `0700` temp sandbox with isolated XDG dirs, isolated `cwd`, and
+ * sanitized dummy secrets.
+ */
+export function verifyIsolatedModelLoad(options: {
+  readonly site: SyncSite
+  readonly configPath: string
+  readonly configDir: string
+  readonly opencodeBin: string
+  readonly checkoutDir?: string
+}): CommandOutcome {
+  const resolvedBin = resolveNativeOpencodeBinary(options.checkoutDir ?? dirname(options.configDir), {
+    probePath: options.opencodeBin,
+    stockLauncher: options.site.stockLauncher,
+  })
+  if (!resolvedBin.ok) {
+    return {
+      ok: false,
+      detail: redactDiagnosticText(`Isolated model load check refused binary: ${resolvedBin.reason}`),
+    }
+  }
+
+  // Account routing accepts a disposable runtime only under `<tmpdir>/opencode/`, by its real path.
+  const sandboxParent = join(realpathSync(tmpdir()), "opencode")
+  mkdirSync(sandboxParent, { recursive: true, mode: 0o700 })
+  const sandboxRoot = mkdtempSync(join(sandboxParent, "oc-sync-model-check-"))
+  if (process.platform !== "win32") {
+    chmodSync(sandboxRoot, 0o700)
+  }
+  const scratchConfigDir = join(sandboxRoot, "config", "opencode")
+  const sandboxHome = join(sandboxRoot, "home")
+  const dummySecretPath = join(sandboxRoot, "dummy-secret")
+
+  try {
+    for (const directory of [
+      scratchConfigDir,
+      sandboxHome,
+      ...["data", "state", "cache"].map((name) => join(sandboxRoot, name, "opencode")),
+    ]) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+    }
+    if (options.site.sandboxHomeLinks !== undefined) linkHomePrerequisites(homedir(), sandboxHome, options.site.sandboxHomeLinks)
+
+    writeFileSync(dummySecretPath, "validation-placeholder\n", { encoding: "utf8", mode: 0o600, flag: "wx" })
+    if (process.platform !== "win32") {
+      chmodSync(dummySecretPath, 0o600)
+    }
+
+    const rawText = readSafeTextFile(options.configPath, options.configDir)
+    let parsed: unknown
+    try {
+      parsed = parseJsonc(rawText)
+    } catch {
+      return {
+        ok: false,
+        detail: `Isolated model load check failed: ${options.configPath} contains invalid JSON/JSONC syntax.`,
+      }
+    }
+    const sanitized = sanitizeConfigForIsolatedCheck(parsed, {
+      configDir: options.configDir,
+      sandboxRoot,
+      dummySecretPath,
+    })
+    const sandboxConfigPath = join(scratchConfigDir, "opencode.jsonc")
+    writeFileSync(sandboxConfigPath, `${JSON.stringify(sanitized, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    })
+    if (process.platform !== "win32") {
+      chmodSync(sandboxConfigPath, 0o600)
+    }
+
+    // Plugin failures are only logged, and only a private server's log reaches stderr.
+    const result = spawnSync(resolvedBin.path, ["models", "--standalone", "--print-logs", "--log-level", "info"], {
+      cwd: sandboxRoot,
+      env: modelCheckEnvironment(process.env, sandboxRoot),
+      encoding: "utf8",
+      timeout: MODEL_CHECK_TIMEOUT_MS,
+      maxBuffer: MODEL_CHECK_MAX_OUTPUT_BYTES,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    if (result.error !== undefined) {
+      return {
+        ok: false,
+        detail: capRedactedSingleLine(
+          `Model load check failed to execute ${resolvedBin.path}: ${result.error.message}`,
+        ),
+      }
+    }
+    if (result.status !== 0) {
+      const summary = summarizeSubprocessFailure(result)
+      return {
+        ok: false,
+        detail: `Staged config failed non-secret \`opencode models\` check (${summary})`,
+      }
+    }
+    const inspected = inspectModelCheckOutput(parsed, result.stdout, result.stderr, options.site)
+    if (inspected.problems.length > 0) {
+      return {
+        ok: false,
+        detail: capRedactedSingleLine(
+          `Staged config failed non-secret \`opencode models\` check: ${inspected.problems.join("; ")}`,
+          MAX_MODEL_CHECK_DETAIL_CHARS,
+        ),
+      }
+    }
+    return {
+      ok: true,
+      detail: `Staged config passed isolated non-secret \`opencode models\` load check (${inspected.pluginCount} plugin(s), ${inspected.modelCount} model(s)).`,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      detail: capRedactedSingleLine(`Isolated model load check failed: ${messageOf(error)}`),
+    }
+  } finally {
+    rmSync(sandboxRoot, { recursive: true, force: true })
+  }
+}
+
+function defaultRestartService(options: {
+  checkoutDir: string
+  opencodeBin?: string
+  env?: NodeJS.ProcessEnv
+  service: LiveServiceStatus
+  stockLauncher?: SiteStockLauncher
+}): CommandOutcome {
+  if (options.service.state === "not-running") {
+    return { ok: true, detail: "OpenCode service is not currently running; no restart required." }
+  }
+  const resolvedBin = resolveNativeOpencodeBinary(
+    options.checkoutDir,
+    options.opencodeBin !== undefined
+      ? { probePath: options.opencodeBin, env: options.env, stockLauncher: options.stockLauncher }
+      : { env: options.env, stockLauncher: options.stockLauncher },
+  )
+  if (!resolvedBin.ok) {
+    return {
+      ok: false,
+      detail: `Cannot restart OpenCode service: ${resolvedBin.reason}`,
+    }
+  }
+  const bin = resolvedBin.path
+  try {
+    const result = spawnSync(bin, ["service", "restart"], {
+      cwd: options.checkoutDir,
+      env: options.env ?? process.env,
+      encoding: "utf8",
+      timeout: SERVICE_RESTART_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    if (result.error !== undefined) {
+      return {
+        ok: false,
+        detail: capRedactedSingleLine(`Failed to run \`${bin} service restart\`: ${result.error.message}`),
+      }
+    }
+    if (result.status !== 0) {
+      return {
+        ok: false,
+        detail: `\`${bin} service restart\` failed (${summarizeSubprocessFailure(result)}).`,
+      }
+    }
+    return { ok: true, detail: `Restarted OpenCode service via \`${bin} service restart\`.` }
+  } catch (error) {
+    return {
+      ok: false,
+      detail: capRedactedSingleLine(`Failed to restart OpenCode service: ${messageOf(error)}`),
+    }
+  }
+}
+
+function defaultTouchConfig(configPath: string): void {
+  if (!existsSync(configPath)) return
+  const now = new Date()
+  utimesSync(configPath, now, now)
+}
+
+/**
+ * The absolute Node program CLI shims start, so they work where PATH lacks it (macOS apps, non-login shells):
+ * `binaries.node` from machine.json, else the first on PATH. Undefined leaves the shim to find `node` itself.
+ */
+export function resolveShimNodePath(manifest: MachineManifest, probes: CompileProbes): string | undefined {
+  if (Object.hasOwn(manifest.binaries, "node")) {
+    const configured = manifest.binaries.node
+    if (!probes.hasBinary(configured)) {
+      throw new Error(`There is no Node program at ${configured}; correct binaries.node in machine.json.`)
+    }
+    return configured
+  }
+  const found = probes.resolveBinary("node")
+  const native = manifest.platform === "win32" ? win32 : posix
+  return found !== undefined && native.isAbsolute(found) ? found : undefined
+}
+
+function checkDiscoveryConfigGuard(checkoutDir: string): string | null {
+  for (const forbidden of ["opencode.json", "opencode.jsonc"]) {
+    const forbiddenPath = join(checkoutDir, forbidden)
+    if (lstatSync(forbiddenPath, { throwIfNoEntry: false }) !== undefined) {
+      return forbiddenPath
+    }
+  }
+  return null
+}
+
+function validateStagedConfigText(stagedText: string, mcpDeniedAgents: readonly string[]): readonly string[] {
+  const problems: string[] = []
+  let parsed: unknown
+  try {
+    parsed = parseJsonc(stagedText)
+  } catch {
+    return ["Staged opencode.jsonc failed JSONC parse: invalid JSON/JSONC syntax."]
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return ["Staged opencode.jsonc root must be a JSON object."]
+  }
+  const root = parsed as Record<string, unknown>
+
+  if (root.$schema !== EXPECTED_SCHEMA_URL) {
+    problems.push(`Staged opencode.jsonc $schema must equal ${EXPECTED_SCHEMA_URL}.`)
+  }
+
+  const experimental = root.experimental
+  const policies =
+    typeof experimental === "object" && experimental !== null && !Array.isArray(experimental)
+      ? (experimental as Record<string, unknown>).policies
+      : undefined
+  if (!Array.isArray(policies) || policies.length === 0 || !isDeepStrictEqual(policies[0], EXPECTED_FIRST_POLICY)) {
+    problems.push(
+      `Staged opencode.jsonc experimental.policies[0] must be ${JSON.stringify(EXPECTED_FIRST_POLICY)}.`,
+    )
+  }
+
+  const agents = isJsonObject(root.agent) ? root.agent : {}
+  const { servers, ...direct } = isJsonObject(root.mcp) ? root.mcp : {}
+  const mcpIds = [...(isJsonObject(servers) ? Object.keys(servers) : []), ...Object.keys(direct)]
+  for (const name of mcpDeniedAgents) {
+    const agent = isJsonObject(agents[name]) ? agents[name] : {}
+    if (agent.disable === true) continue
+    const permission = isJsonObject(agent.permission) ? agent.permission : {}
+    for (const id of mcpIds) {
+      const denyKey = `${id}_*`
+      if (permission[denyKey] !== "deny") {
+        problems.push(`Staged opencode.jsonc is missing agent.${name}.permission["${denyKey}"] = "deny".`)
+      }
+    }
+  }
+
+  return problems
+}
+
+function servicePackConfigChanged(
+  previousConfigText: string | null,
+  compiled: CompiledMachine,
+  previousState: SyncState | null,
+  site: SyncSite,
+): boolean {
+  const activeServicePacks = compiled.activePacks.filter((id) => compiled.restartClasses[id] === "service")
+  if (activeServicePacks.length === 0) return false
+  if (previousState === null || previousConfigText === null) return true
+
+  let previousParsed: unknown
+  try {
+    previousParsed = parseJsonc(previousConfigText)
+  } catch {
+    return true
+  }
+  if (typeof previousParsed !== "object" || previousParsed === null || Array.isArray(previousParsed)) {
+    return true
+  }
+  const prevRoot = previousParsed as Record<string, unknown>
+  const prevPlugins = Array.isArray(prevRoot.plugin) ? prevRoot.plugin : []
+  const nextPlugins = compiled.config.plugin
+
+  // Map service-class pack IDs to plugin directory names they own.
+  const servicePluginNames = new Set<string>()
+  for (const id of activeServicePacks) servicePluginNames.add(id)
+  for (const id of site.accounts?.servicePlugins ?? []) servicePluginNames.add(id)
+
+  const pluginPaths = extendPluginPaths(site.pluginPaths)
+  const extractServiceEntries = (plugins: readonly unknown[]): unknown[] =>
+    plugins.filter((entry) => {
+      const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
+      const parsed = parsePluginLocation(url, pluginPaths)
+      if (parsed !== null && servicePluginNames.has(parsed.pluginId)) return true
+      for (const name of servicePluginNames) {
+        if (url.endsWith(`/plugins/v2/${name}`) || url.endsWith(`/${name}`)) return true
+      }
+      return false
+    })
+
+  return !isDeepStrictEqual(extractServiceEntries(prevPlugins), extractServiceEntries(nextPlugins))
+}
+
+function legacyPluginUrlsMigrated(
+  previousConfigText: string | null,
+  compiled: CompiledMachine,
+  pluginPaths: PluginPathMap,
+): boolean {
+  if (previousConfigText === null) return false
+  let previousParsed: unknown
+  try {
+    previousParsed = parseJsonc(previousConfigText)
+  } catch {
+    return false
+  }
+  if (typeof previousParsed !== "object" || previousParsed === null || Array.isArray(previousParsed)) {
+    return false
+  }
+  const prevPlugins = Array.isArray((previousParsed as Record<string, unknown>).plugin)
+    ? ((previousParsed as Record<string, unknown>).plugin as readonly unknown[])
+    : []
+  const prevHasLegacy = prevPlugins.some((entry) => {
+    const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
+    return isLegacyPluginUrl(url, pluginPaths)
+  })
+  if (!prevHasLegacy) return false
+  return compiled.config.plugin.some((entry) => {
+    const url = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : ""
+    return parsePluginLocation(url, pluginPaths)?.layout === "workspace"
+  })
+}
+
+function buildRestartCommand(level: "service" | "desktop" | "service+desktop"): string {
+  if (level === "service+desktop") {
+    return "opencode service restart && quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+  }
+  return level === "desktop"
+    ? "Quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+    : "opencode service restart"
+}
+
+function mergeRestartReasons(
+  parts: readonly (string | null | undefined)[],
+  options: { readonly stripBusyDeferred?: boolean } = {},
+): string {
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const part of parts) {
+    if (part === undefined || part === null) continue
+    for (const rawSegment of part.split("; ")) {
+      const segment = rawSegment.trim()
+      if (segment.length === 0) continue
+      if (options.stripBusyDeferred === true && BUSY_DEFER_SEGMENT_RE.test(segment)) continue
+      if (!seen.has(segment)) {
+        seen.add(segment)
+        unique.push(segment)
+      }
+    }
+  }
+  return unique.join("; ")
+}
+
+function artifactKey(artifact: ManagedArtifact): string {
+  return `${artifact.kind}\0${resolve(artifact.path)}`
+}
+
+function mergeManagedArtifacts(
+  previous: readonly ManagedArtifact[],
+  current: readonly ManagedArtifact[],
+  retiredKeys: ReadonlySet<string>,
+): ManagedArtifact[] {
+  const merged = new Map<string, ManagedArtifact>()
+  for (const item of previous) {
+    const key = artifactKey(item)
+    if (!retiredKeys.has(key)) {
+      merged.set(key, item)
+    }
+  }
+  for (const item of current) {
+    merged.set(artifactKey(item), item)
+  }
+  return [...merged.values()]
+}
+
+function isModuleNotFoundError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") return true
+  const msg = messageOf(error)
+  return msg.includes("ERR_MODULE_NOT_FOUND") || msg.includes("Cannot find package")
+}
+
+export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> {
+  const { site } = options
+  const patches = patchesOf(site)
+  const dryRun = options.dryRun === true
+  const hotOnly = options.hotOnly === true
+  const restartRequested = options.restart === true
+  const noGit = options.noGit === true
+  const skipModelCheck = options.skipModelCheck === true
+  const allowCrossHost = options.allowCrossHost === true
+  const checkoutDir = resolve(options.checkoutDir)
+  const toolkitDir = resolve(resolveToolkitDir(site, checkoutDir))
+  const configDir = resolve(options.configDir)
+  const hostHomeDir = resolve(options.hostHomeDir ?? homedir())
+
+  const runGit = options.deps?.runGit ?? defaultRunGit
+  const runReexec = options.deps?.reexecUpdatedCli ?? defaultReexecUpdatedCli
+  const runNpmInstall = options.deps?.runNpmInstall ?? defaultRunNpmInstall
+  const runVerifyWorkspaceLinks = options.deps?.verifyWorkspaceLinks ?? defaultVerifyWorkspaceLinks
+  const runCheckPatches = options.deps?.checkPatches ?? patches.check
+  const runApplyPatches = options.deps?.applyPatches ?? patches.apply
+  const runCheckHelpers = options.deps?.checkHelpers ?? checkNativeHelpers
+  const runBuildHelpers = options.deps?.buildHelpers ?? buildNativeHelpers
+  const runInstallShims = options.deps?.installShims ?? installCliShims
+  const runUninstallShims = options.deps?.uninstallShims ?? uninstallCliShims
+  const runSyncSkills = options.deps?.syncSkills ?? syncSkills
+  const runUninstallSkills = options.deps?.uninstallSkills ?? uninstallSkills
+  const runDiffDesktopOverride = options.deps?.diffDesktopOverride ?? diffOverride
+  const runInstallDesktopOverride = options.deps?.installDesktopOverride ?? installContextGauge
+  const runRemoveDesktopOverride = options.deps?.removeDesktopOverride ?? removeContextGauge
+  const runProbeService = options.deps?.probeService ?? probeLiveService
+  const runRestartService =
+    options.deps?.restartService ??
+    ((opts: Parameters<typeof defaultRestartService>[0]) =>
+      defaultRestartService({ ...opts, stockLauncher: site.stockLauncher }))
+  const runTouchConfig = options.deps?.touchConfig ?? defaultTouchConfig
+  const runDetectHost = options.deps?.detectHost ?? defaultDetectHost
+
+  let cachedHostInfo: HostInfo | null | undefined
+  const getHostInfo = (): HostInfo | null => {
+    if (cachedHostInfo !== undefined) return cachedHostInfo
+    try {
+      cachedHostInfo = runDetectHost({
+        root: checkoutDir,
+        ...(site.compatNestedParents !== undefined ? { nestedParents: site.compatNestedParents } : {}),
+      })
+    } catch {
+      cachedHostInfo = null
+    }
+    return cachedHostInfo
+  }
+  const getNativeOpencodeBinResolution = (): NativeBinaryResolution =>
+    resolveNativeOpencodeBinary(checkoutDir, {
+      ...(options.deps?.detectHost !== undefined ? { detectHost: options.deps.detectHost } : {}),
+      ...(site.stockLauncher !== undefined ? { stockLauncher: site.stockLauncher } : {}),
+    })
+  const getOpencodeVersion = (): string | null => {
+    if (options.deps?.detectOpencodeVersion !== undefined) {
+      return options.deps.detectOpencodeVersion(checkoutDir)
+    }
+    const info = getHostInfo()
+    return info !== null && info.binary.status === "found" ? info.binary.version : null
+  }
+
+  const steps: ApplyStep[] = []
+  const errors: string[] = []
+  const guidance: string[] = []
+  const backups: ApplyBackup[] = []
+  let newOptionalPacks: readonly string[] = []
+
+  const failResult = (
+    exitCode: 1 | 2,
+    state: SyncState | null = null,
+    pendingRestart: PendingRestart | null = state?.pendingRestart ?? null,
+    activation: ActivationLevel = "none",
+  ): ApplyResult => ({
+    ok: false,
+    exitCode,
+    dryRun,
+    activation,
+    pendingRestart,
+    backups,
+    steps,
+    errors,
+    guidance,
+    newOptionalPacks,
+    state,
+  })
+
+  // -------------------------------------------------------------------------
+  // Step 1: Preflight (discovery-named root guard + optional git FF + re-exec)
+  // -------------------------------------------------------------------------
+  const forbiddenPre = checkDiscoveryConfigGuard(checkoutDir)
+  if (forbiddenPre !== null) {
+    const msg = `Refusing to sync: discovery-named config ${forbiddenPre} exists in checkout root.`
+    steps.push({ name: "preflight", status: "failed", detail: msg })
+    errors.push(msg)
+    guidance.push(`Remove ${forbiddenPre} so OpenCode does not load it as project configuration.`)
+    return failResult(EXIT_ERROR)
+  }
+  steps.push({ name: "preflight", status: "ok", detail: "Checkout root has no discovery-named opencode.json*." })
+
+  let appliedCommit: string | null = null
+  if (noGit) {
+    if (existsSync(join(checkoutDir, ".git"))) {
+      const head = await runGit(["rev-parse", "HEAD"], checkoutDir)
+      if (head.exitCode === 0 && head.stdout.trim().length > 0) {
+        appliedCommit = head.stdout.trim()
+      }
+    }
+    steps.push({ name: "git-sync", status: "skipped", detail: "Skipped git sync (--no-git)." })
+  } else {
+    const status = await runGit(["status", "--porcelain"], checkoutDir)
+    if (status.exitCode !== 0) {
+      const msg = `git status failed in ${checkoutDir}: ${status.stderr.trim() || `exit ${status.exitCode}`}`
+      steps.push({ name: "git-sync", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR)
+    }
+    if (status.stdout.trim().length > 0) {
+      const msg = `Checkout ${checkoutDir} has uncommitted changes; commit or stash them before running oc-sync apply.`
+      steps.push({ name: "git-sync", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR)
+    }
+
+    const fetched = await runGit(["fetch", "origin", "main"], checkoutDir)
+    if (fetched.exitCode !== 0) {
+      const msg = `git fetch origin main failed: ${fetched.stderr.trim() || `exit ${fetched.exitCode}`}`
+      steps.push({ name: "git-sync", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR)
+    }
+
+    const ancestor = await runGit(["merge-base", "--is-ancestor", "HEAD", "origin/main"], checkoutDir)
+    if (ancestor.exitCode !== 0) {
+      const msg = "Checkout HEAD is not an ancestor of origin/main; refusing to fast-forward diverged history."
+      steps.push({ name: "git-sync", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR)
+    }
+
+    const headRev = await runGit(["rev-parse", "HEAD"], checkoutDir)
+    const remoteRev = await runGit(["rev-parse", "origin/main"], checkoutDir)
+    if (headRev.exitCode !== 0 || remoteRev.exitCode !== 0) {
+      const msg = "Unable to resolve HEAD or origin/main commit hash."
+      steps.push({ name: "git-sync", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR)
+    }
+
+    const headSha = headRev.stdout.trim()
+    const remoteSha = remoteRev.stdout.trim()
+    if (headSha === remoteSha) {
+      appliedCommit = headSha
+      steps.push({ name: "git-sync", status: "ok", detail: `Checkout already at origin/main (${headSha.slice(0, 12)}).` })
+    } else if (dryRun) {
+      appliedCommit = headSha
+      steps.push({
+        name: "git-sync",
+        status: "planned",
+        detail: `Would fast-forward checkout from ${headSha.slice(0, 12)} to ${remoteSha.slice(0, 12)}.`,
+      })
+    } else {
+      const ff = await runGit(["merge", "--ff-only", "origin/main"], checkoutDir)
+      if (ff.exitCode !== 0) {
+        const msg = `git merge --ff-only origin/main failed: ${ff.stderr.trim() || `exit ${ff.exitCode}`}`
+        steps.push({ name: "git-sync", status: "failed", detail: msg })
+        errors.push(msg)
+        return failResult(EXIT_ERROR)
+      }
+      appliedCommit = remoteSha
+      const gitSyncStep: ApplyStep = {
+        name: "git-sync",
+        status: "changed",
+        detail: `Fast-forwarded checkout to origin/main (${remoteSha.slice(0, 12)}).`,
+      }
+      steps.push(gitSyncStep)
+
+      // Re-run discovery-named root config guard AFTER merge.
+      const forbiddenPost = checkDiscoveryConfigGuard(checkoutDir)
+      if (forbiddenPost !== null) {
+        const msg = `Refusing to sync after fast-forward: discovery-named config ${forbiddenPost} exists in checkout root.`
+        steps.push({ name: "preflight", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push(`Remove ${forbiddenPost} so OpenCode does not load it as project configuration.`)
+        return failResult(EXIT_ERROR)
+      }
+
+      // Re-enter updated CLI from the fast-forwarded checkout so Steps 2-7 run with the new code.
+      if (process.env.OC_SYNC_REEXEC !== "1") {
+        const forwardedFlags: string[] = [
+          "--checkout-dir",
+          checkoutDir,
+          "--config-dir",
+          configDir,
+        ]
+        if (options.hostHomeDir !== undefined) forwardedFlags.push("--home-dir", hostHomeDir)
+        if (hotOnly) forwardedFlags.push("--hot-only")
+        if (restartRequested) forwardedFlags.push("--restart")
+        if (options.nonInteractive === true) forwardedFlags.push("--non-interactive")
+        if (skipModelCheck) forwardedFlags.push("--skip-model-check")
+        if (options.binDir !== undefined) forwardedFlags.push("--bin-dir", resolve(options.binDir))
+
+        const reexecArgv = [
+          join(checkoutDir, "scripts", "oc-sync.ts"),
+          "apply",
+          "--no-git",
+          "--json",
+          ...forwardedFlags,
+        ]
+        const reexecEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          OC_SYNC_REEXEC: "1",
+        }
+        try {
+          const childResult = await runReexec({
+            checkoutDir,
+            argv: reexecArgv,
+            env: reexecEnv,
+          })
+          const filteredChildSteps = childResult.steps.filter(
+            (step) => !(step.name === "git-sync" && step.status === "skipped"),
+          )
+          return {
+            ...childResult,
+            steps: [gitSyncStep, ...filteredChildSteps],
+          }
+        } catch (error) {
+          const msg = `Failed to re-execute updated CLI after fast-forward: ${messageOf(error)}`
+          steps.push({ name: "git-sync", status: "failed", detail: msg })
+          errors.push(msg)
+          return failResult(EXIT_ERROR)
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 2: Load previous sync-state, migrate machine.json & validate host
+  // -------------------------------------------------------------------------
+  let previousState: SyncState | null = null
+  try {
+    previousState = readSyncState(configDir)
+  } catch (error) {
+    const msg = `Failed to read sync-state.json: ${messageOf(error)}`
+    steps.push({ name: "sync-state", status: "failed", detail: msg })
+    errors.push(msg)
+    if (error instanceof SyncStateSchemaVersionError) {
+      guidance.push(
+        "Update your checkout to the version that wrote sync-state.json, or review and migrate sync-state.json before retrying.",
+      )
+      return failResult(EXIT_MIGRATION_REQUIRED)
+    }
+    return failResult(EXIT_ERROR)
+  }
+
+  const manifestFile = machineManifestPath(configDir)
+  if (lstatSync(manifestFile, { throwIfNoEntry: false }) === undefined) {
+    const msg = `Machine manifest not found at ${manifestFile}.`
+    steps.push({ name: "load-manifest", status: "failed", detail: msg })
+    errors.push(msg)
+    guidance.push("Run `oc-sync init` (or `oc-sync init --from-existing`) to create machine.json.")
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  let manifestText: string
+  try {
+    manifestText = readSafeTextFile(manifestFile, configDir)
+  } catch (error) {
+    const msg = `Refused to read ${manifestFile}: ${redactDiagnosticText(messageOf(error))}`
+    steps.push({ name: "load-manifest", status: "failed", detail: msg })
+    errors.push(msg)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  let rawManifest: unknown
+  try {
+    rawManifest = parseJsonc(manifestText)
+  } catch {
+    const msg = `Failed to parse ${manifestFile}: invalid JSON/JSONC syntax.`
+    steps.push({ name: "load-manifest", status: "failed", detail: msg })
+    errors.push(msg)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  let migration: ReturnType<typeof migrateMachineManifest>
+  try {
+    migration = migrateMachineManifest(rawManifest, {
+      site,
+      previousKnownPacks: previousState?.knownPacks,
+    })
+  } catch (error) {
+    const msg = messageOf(error)
+    steps.push({ name: "migrate-manifest", status: "failed", detail: msg })
+    errors.push(msg)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  if (migration.status === "migration-required") {
+    steps.push({
+      name: "migrate-manifest",
+      status: "failed",
+      detail: migration.reasons.join("; "),
+    })
+    errors.push(...migration.reasons)
+    guidance.push(...migration.guidance)
+    return failResult(EXIT_MIGRATION_REQUIRED, previousState)
+  }
+
+  newOptionalPacks = migration.newOptionalPacks
+  if (migration.notes.length > 0) {
+    guidance.push(...migration.notes)
+  }
+
+  const manifest: MachineManifest = migration.manifest
+
+  // Host consistency check (fail closed when manifest targets a different host/user/checkout).
+  if (!allowCrossHost) {
+    const hostMismatches: string[] = []
+    if (manifest.platform !== process.platform) {
+      hostMismatches.push(
+        `manifest platform ${JSON.stringify(manifest.platform)} does not match host platform ${JSON.stringify(process.platform)}`,
+      )
+    }
+    if (manifest.arch !== process.arch) {
+      hostMismatches.push(
+        `manifest arch ${JSON.stringify(manifest.arch)} does not match host arch ${JSON.stringify(process.arch)}`,
+      )
+    }
+    if (resolve(manifest.homeDir) !== hostHomeDir) {
+      hostMismatches.push(
+        `manifest homeDir (${manifest.homeDir}) does not match host homeDir (${hostHomeDir})`,
+      )
+    }
+    if (!sameResolvedPath(manifest.checkoutDir, checkoutDir)) {
+      hostMismatches.push(
+        `manifest checkoutDir (${manifest.checkoutDir}) does not match active checkoutDir (${checkoutDir})`,
+      )
+    }
+    const manifestXdg = machinePaths(manifest)
+    if (!sameResolvedPath(manifestXdg.config, configDir)) {
+      hostMismatches.push(
+        `manifest configDir (${manifestXdg.config}) derived from homeDir/xdg does not match target configDir (${configDir})`,
+      )
+    }
+    const homeStat = statSync(manifest.homeDir, { throwIfNoEntry: false })
+    if (homeStat === undefined || !homeStat.isDirectory()) {
+      hostMismatches.push(`manifest homeDir (${manifest.homeDir}) does not exist as a directory on this host`)
+    }
+    if (hostMismatches.length > 0) {
+      const msg = `Refusing to apply manifest targeting a different host or checkout: ${hostMismatches.join("; ")}.`
+      steps.push({ name: "host-validation", status: "failed", detail: msg })
+      errors.push(msg)
+      guidance.push(
+        `Verify ${manifestFile} belongs to this machine and checkout, or re-run \`oc-sync init\` for this host.`,
+      )
+      return failResult(EXIT_ERROR, previousState)
+    }
+  }
+
+  if (migration.status === "migrated") {
+    if (dryRun) {
+      steps.push({
+        name: "migrate-manifest",
+        status: "planned",
+        detail: `Would migrate ${manifestFile} in place.`,
+      })
+    } else {
+      atomicWriteFile(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 })
+      steps.push({
+        name: "migrate-manifest",
+        status: "changed",
+        detail: `Migrated ${manifestFile} to current schema.`,
+      })
+    }
+  } else {
+    steps.push({ name: "migrate-manifest", status: "ok", detail: "machine.json schema is up to date." })
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 3: Fail-closed compile, ID validation & staged config pre-validation
+  // -------------------------------------------------------------------------
+  const accountsBlocked = site.accounts?.blocked?.(manifest.accounts)
+  if (accountsBlocked !== undefined) {
+    const msg = `Refusing to apply: ${accountsBlocked.reason}`
+    steps.push({ name: "compile-config", status: "failed", detail: msg })
+    errors.push(msg)
+    guidance.push(accountsBlocked.guidance)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  const probes = options.probes ?? createHostProbes({ platform: manifest.platform })
+  let compiled: CompiledMachine
+  try {
+    compiled = compileMachineConfig(manifest, probes, site)
+  } catch (error) {
+    const problems = error instanceof CompileError ? error.problems : [messageOf(error)]
+    const isDrift = isOverrideDriftError(error)
+    steps.push({
+      name: "compile-config",
+      status: "failed",
+      detail: problems.join("; "),
+    })
+    errors.push(...problems)
+    if (isDrift) {
+      guidance.push(
+        `Review overrides in ${manifestFile}: upstream compiled defaults changed and no longer match your expect precondition.`,
+      )
+      return failResult(EXIT_MIGRATION_REQUIRED, previousState)
+    }
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  if (compiled.activePacks.includes("mcp-playwright-firefox")) {
+    const envLocalPath = join(checkoutDir, ".env.local")
+    if (!isRegularFile(envLocalPath)) {
+      const msg = `Pack mcp-playwright-firefox requires ${envLocalPath}, which does not exist.`
+      steps.push({ name: "compile-config", status: "failed", detail: msg })
+      errors.push(msg)
+      guidance.push(`Create ${envLocalPath} or disable packs.mcp-playwright-firefox in ${manifestFile}.`)
+      return failResult(EXIT_ERROR, previousState)
+    }
+  }
+
+  let requiredHelperIds: NativeHelperId[]
+  let requestedShimIds: CliShimId[]
+  let shimNodePath: string | undefined
+  try {
+    requiredHelperIds = validateRequiredHelperIds(compiled.requiredHelpers)
+    requestedShimIds = validateRequiredCliShimIds([...compiled.requiredCliShims, "oc-sync"], site.extraShims)
+    shimNodePath = resolveShimNodePath(manifest, probes)
+  } catch (error) {
+    const msg = messageOf(error)
+    steps.push({ name: "compile-config", status: "failed", detail: msg })
+    errors.push(msg)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  // Validate compiled opencode.jsonc structure BEFORE any mutations to shims, skills, helpers, or overrides!
+  const preValidationProblems = validateStagedConfigText(compiled.renderedJsonc, site.baseConfig.mcpDeniedAgents)
+  if (preValidationProblems.length > 0) {
+    steps.push({ name: "opencode-config", status: "failed", detail: preValidationProblems.join("; ") })
+    errors.push(...preValidationProblems)
+    return failResult(EXIT_ERROR, previousState)
+  }
+
+  steps.push({
+    name: "compile-config",
+    status: "ok",
+    detail: `Compiled ${compiled.activePacks.length} active pack(s).`,
+  })
+
+  // Precompute four-layer instructions candidate in memory using the resolved CompiledMachine.
+  let instructionsBuild: SyncInstructionsBuild
+  try {
+    instructionsBuild = buildSyncInstructions({
+      site,
+      compiledMachine: compiled,
+      configDir,
+      checkoutDir,
+    })
+  } catch (error) {
+    const msg = `Failed to build AGENTS.md instructions: ${messageOf(error)}`
+    steps.push({ name: "instructions", status: "failed", detail: msg })
+    errors.push(msg)
+    return failResult(EXIT_ERROR, previousState)
+  }
+  const receiptCandidate = renderInstructionReceipt(instructionsBuild, configDir, appliedCommit)
+  if (instructionsBuild.legacyMode) {
+    guidance.push(
+      `AGENTS.md is compiled in transitional legacy mode from ${instructionsBuild.machineSource}. Migrate local host facts to ${join(configDir, "machine-local.md")} to enable synthesized machine and MCP inventory.`,
+    )
+  } else if (instructionsBuild.inactiveLegacySource !== null) {
+    guidance.push(
+      `Legacy ${instructionsBuild.inactiveLegacySource} is inactive because ${instructionsBuild.machineSource ?? "modular Layer 4"} takes precedence; remove or archive it when no longer needed.`,
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 4: Dependencies (npm + patches) and staged model-load validation
+  //         Run BEFORE mutating shims, skills, helpers, overrides, or live files!
+  // -------------------------------------------------------------------------
+  let npmChanged = false
+  let patchesChanged = false
+  let helpersChanged = false
+  let skillsChanged = false
+  let desktopOverrideChanged = false
+
+  const managedArtifacts: ManagedArtifact[] = []
+  const retiredArtifactKeys = new Set<string>()
+  let mutatedArtifacts = false
+
+  const lockfilePath = join(checkoutDir, "package-lock.json")
+  const nodeModulesPath = join(checkoutDir, "node_modules")
+  const currentLockfileHash = existsSync(lockfilePath) ? sha256SafeFile(lockfilePath, configDir) : null
+
+  const helperHashes: Record<string, string> = {}
+  const shimHashes: Record<string, string> = {}
+  const skillHashes: Record<string, string> = {}
+  const desktopOverrideHashes: Record<string, string> = {}
+  let patchesHash: string | null = null
+  let configChanged = false
+  let configWritten = false
+  let instructionsChanged = false
+  let instructionsWritten = false
+  let instructionsHash: string | null = null
+  const compiledConfigHash = sha256Text(compiled.renderedJsonc)
+
+  // Persist partial receipt whenever reconciliation fails AFTER mutating any artifact,
+  // so newly installed/updated files are never orphaned without a receipt in sync-state.json.
+  const failWithPartialState = (exitCode: 1 | 2): ApplyResult => {
+    const partialServicePackChanged =
+      configWritten && servicePackConfigChanged(previousConfigText, compiled, previousState, site)
+    const partialLegacyLayoutMigrated =
+      configWritten && legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+    const anyMutation =
+      mutatedArtifacts ||
+      retiredArtifactKeys.size > 0 ||
+      npmChanged ||
+      patchesChanged ||
+      helpersChanged ||
+      desktopOverrideChanged ||
+      configWritten
+    if (dryRun || !anyMutation) {
+      return failResult(exitCode, previousState)
+    }
+    const mergedArtifacts = mergeManagedArtifacts(
+      previousState?.managedArtifacts ?? [],
+      managedArtifacts,
+      retiredArtifactKeys,
+    )
+    const partialHashes: SyncHashes = {
+      lockfile: npmChanged ? currentLockfileHash : previousState?.hashes.lockfile ?? null,
+      patches: patchesChanged ? patchesHash : previousState?.hashes.patches ?? null,
+      compiledConfig: configWritten ? compiledConfigHash : previousState?.hashes.compiledConfig ?? null,
+      instructions: instructionsWritten ? instructionsHash : previousState?.hashes.instructions ?? null,
+      helpers: { ...(previousState?.hashes.helpers ?? {}), ...helperHashes },
+      shims: { ...(previousState?.hashes.shims ?? {}), ...shimHashes },
+      skills: { ...(previousState?.hashes.skills ?? {}), ...skillHashes },
+      desktopOverrides: { ...(previousState?.hashes.desktopOverrides ?? {}), ...desktopOverrideHashes },
+    }
+    const prevPending = previousState?.pendingRestart ?? null
+    const prevNeedsService =
+      prevPending !== null && (prevPending.level === "service" || prevPending.level === "service+desktop")
+    const prevNeedsDesktop =
+      prevPending !== null && (prevPending.level === "desktop" || prevPending.level === "service+desktop")
+    const partialNeedsService =
+      prevNeedsService ||
+      npmChanged ||
+      patchesChanged ||
+      helpersChanged ||
+      partialServicePackChanged ||
+      partialLegacyLayoutMigrated
+    const partialNeedsDesktop = prevNeedsDesktop || desktopOverrideChanged
+    let partialPendingRestart: PendingRestart | null = prevPending
+    if (partialNeedsService || partialNeedsDesktop) {
+      const partialLevel: "service" | "desktop" | "service+desktop" =
+        partialNeedsService && partialNeedsDesktop
+          ? "service+desktop"
+          : partialNeedsDesktop
+            ? "desktop"
+            : "service"
+      const reasons: string[] = []
+      if (prevPending !== null) reasons.push(prevPending.reason)
+      if (npmChanged) reasons.push("npm dependencies were updated before a later step failed")
+      if (patchesChanged) reasons.push(`${patches.label} patches were updated before a later step failed`)
+      if (helpersChanged) reasons.push("native helpers were rebuilt before a later step failed")
+      if (partialServicePackChanged) reasons.push("service-class configuration changed before a later step failed")
+      if (partialLegacyLayoutMigrated) reasons.push("plugin URLs migrated from plugins/v2/* to workspace packages/* before a later step failed")
+      if (desktopOverrideChanged) reasons.push("Desktop context-gauge override was updated before a later step failed")
+      partialPendingRestart = {
+        level: partialLevel,
+        reason: mergeRestartReasons(reasons, { stripBusyDeferred: true }),
+        command: buildRestartCommand(partialLevel),
+        busySessions: prevPending?.busySessions ?? [],
+      }
+    }
+    const partialState: SyncState = {
+      schemaVersion: SYNC_STATE_SCHEMA_VERSION,
+      appliedCommit: previousState?.appliedCommit ?? null,
+      installedOpencodeVersion: getOpencodeVersion() ?? previousState?.installedOpencodeVersion ?? null,
+      knownPacks: previousState?.knownPacks ?? [],
+      hashes: partialHashes,
+      pendingRestart: partialPendingRestart,
+      managedArtifacts: mergedArtifacts,
+    }
+    try {
+      writeSyncState(configDir, partialState)
+      return failResult(exitCode, partialState)
+    } catch (writeError) {
+      errors.push(`Additionally failed to persist partial sync-state.json: ${messageOf(writeError)}`)
+      return failResult(exitCode, previousState)
+    }
+  }
+
+  // 4a. package-lock.json + node_modules + workspace symlinks
+  const linksBefore = runVerifyWorkspaceLinks(checkoutDir)
+  const workspaceLinksBroken = linksBefore.configuredWorkspaces && !linksBefore.ok
+  const summarizeLinkIssues = (verification: WorkspaceLinksVerification): string => {
+    const sample = verification.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.name} (${issue.status})`)
+      .join(", ")
+    const more = verification.issues.length > 3 ? ` (+${verification.issues.length - 3} more)` : ""
+    return `${sample}${more}`
+  }
+
+  if (options.bootstrapNpmInstalled === true && !dryRun) {
+    if (options.bootstrapLockfileHash !== undefined && options.bootstrapLockfileHash !== currentLockfileHash) {
+      const msg = `package-lock.json drifted during oc-sync bootstrap (${options.bootstrapLockfileHash ? options.bootstrapLockfileHash.slice(0, 12) : "missing"} -> ${currentLockfileHash ? currentLockfileHash.slice(0, 12) : "missing"}); refusing to continue.`
+      steps.push({ name: "npm-install", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR, previousState)
+    }
+    if (workspaceLinksBroken) {
+      const msg = `Workspace links remain invalid after oc-sync bootstrap: ${summarizeLinkIssues(linksBefore)}.`
+      steps.push({ name: "npm-install", status: "failed", detail: msg })
+      errors.push(msg)
+      return failResult(EXIT_ERROR, previousState)
+    }
+    npmChanged = true
+    steps.push({
+      name: "npm-install",
+      status: "changed",
+      detail: "Dependencies and workspace links installed by oc-sync bootstrap (npm install --ignore-scripts).",
+    })
+  } else if (currentLockfileHash === null && !workspaceLinksBroken) {
+    steps.push({ name: "npm-install", status: "skipped", detail: "No package-lock.json in checkout." })
+  } else {
+    const nodeModulesExists = existsSync(nodeModulesPath)
+    const lockfileChanged =
+      currentLockfileHash !== null && previousState?.hashes.lockfile !== currentLockfileHash
+    if (!nodeModulesExists || lockfileChanged || workspaceLinksBroken) {
+      const installReason = workspaceLinksBroken
+        ? `workspace link(s) invalid: ${summarizeLinkIssues(linksBefore)}`
+        : !nodeModulesExists
+          ? "node_modules missing"
+          : "package-lock.json changed"
+      if (dryRun) {
+        npmChanged = true
+        steps.push({
+          name: "npm-install",
+          status: "planned",
+          detail: `Would run npm install --ignore-scripts (${installReason}).`,
+        })
+      } else {
+        const outcome = await runNpmInstall(checkoutDir)
+        if (!outcome.ok) {
+          steps.push({ name: "npm-install", status: "failed", detail: outcome.detail })
+          errors.push(outcome.detail)
+          return failResult(EXIT_ERROR, previousState)
+        }
+        const postInstallLockfileHash = existsSync(lockfilePath) ? sha256SafeFile(lockfilePath, configDir) : null
+        if (currentLockfileHash !== null && postInstallLockfileHash !== currentLockfileHash) {
+          const msg = `package-lock.json drifted during npm install --ignore-scripts (${currentLockfileHash.slice(0, 12)} -> ${postInstallLockfileHash ? postInstallLockfileHash.slice(0, 12) : "missing"}); refusing to continue.`
+          steps.push({ name: "npm-install", status: "failed", detail: msg })
+          errors.push(msg)
+          return failResult(EXIT_ERROR, previousState)
+        }
+        const linksAfter = runVerifyWorkspaceLinks(checkoutDir)
+        if (linksAfter.configuredWorkspaces && !linksAfter.ok) {
+          const msg = `Workspace links remain invalid after npm install --ignore-scripts: ${summarizeLinkIssues(linksAfter)}.`
+          steps.push({ name: "npm-install", status: "failed", detail: msg })
+          errors.push(msg)
+          return failResult(EXIT_ERROR, previousState)
+        }
+        npmChanged = true
+        steps.push({ name: "npm-install", status: "changed", detail: outcome.detail })
+      }
+    } else {
+      steps.push({
+        name: "npm-install",
+        status: "ok",
+        detail: linksBefore.configuredWorkspaces
+          ? `node_modules matches package-lock.json hash and all ${linksBefore.expectedCount} workspace links are valid.`
+          : "node_modules matches package-lock.json hash.",
+      })
+    }
+  }
+
+  // 4b. Site patches
+  if (!compiled.requiredPatches) {
+    steps.push({ name: patches.id, status: "skipped", detail: `No active pack requires ${patches.label} patches.` })
+  } else {
+    let checkRes: PatchCheckResult
+    try {
+      checkRes = runCheckPatches(checkoutDir)
+    } catch (error) {
+      const msg = `Failed to check ${patches.label} patches: ${messageOf(error)}`
+      steps.push({ name: patches.id, status: "failed", detail: msg })
+      errors.push(msg)
+      return failWithPartialState(EXIT_ERROR)
+    }
+    patchesHash = checkRes.bundleDigest
+    if (npmChanged || !checkRes.ok) {
+      if (dryRun) {
+        patchesChanged = true
+        steps.push({
+          name: patches.id,
+          status: "planned",
+          detail: npmChanged
+            ? `Would re-apply ${patches.label} patches after npm install.`
+            : `Would apply ${patches.label} patches (${checkRes.errors.length} issue(s) detected).`,
+        })
+      } else {
+        try {
+          const applied = runApplyPatches(checkoutDir)
+          patchesHash = applied.bundleDigest
+          patchesChanged = true
+          steps.push({
+            name: patches.id,
+            status: "changed",
+            detail: `Applied ${applied.appliedDescriptors.length} ${patches.label} patch descriptor(s).`,
+          })
+        } catch (error) {
+          const msg = `Failed to apply ${patches.label} patches: ${messageOf(error)}`
+          steps.push({ name: patches.id, status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+      }
+    } else {
+      steps.push({ name: patches.id, status: "ok", detail: `${patches.label} patches are up to date.` })
+    }
+  }
+
+  // 4c. Stage candidate opencode.jsonc (0o600) & run isolated non-secret model-load check
+  //     BEFORE backups or mutating shims/skills/helpers/overrides/live config!
+  const liveConfigPath = join(configDir, "opencode.jsonc")
+
+  if (!dryRun) {
+    mkdirSync(configDir, { recursive: true })
+  }
+  const stageDir = existsSync(configDir) ? configDir : tmpdir()
+  const stagedConfigPath = join(
+    stageDir,
+    `.opencode.jsonc.stage.${process.pid}.${randomBytes(6).toString("hex")}`,
+  )
+
+  let previousConfigText: string | null = null
+
+  try {
+    writeFileSync(stagedConfigPath, compiled.renderedJsonc, {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    })
+    if (process.platform !== "win32") {
+      chmodSync(stagedConfigPath, 0o600)
+    }
+
+    const stagedText = readSafeTextFile(stagedConfigPath, configDir)
+    const stagedProblems = validateStagedConfigText(stagedText, site.baseConfig.mcpDeniedAgents)
+    if (stagedProblems.length > 0) {
+      steps.push({ name: "opencode-config", status: "failed", detail: stagedProblems.join("; ") })
+      errors.push(...stagedProblems)
+      return failWithPartialState(EXIT_ERROR)
+    }
+
+    if (!skipModelCheck) {
+      const binResolution = getNativeOpencodeBinResolution()
+      if (options.deps?.verifyModelLoad !== undefined) {
+        const modelCheck = await options.deps.verifyModelLoad({
+          configPath: stagedConfigPath,
+          configDir,
+          opencodeBin: binResolution.ok ? binResolution.path : "opencode",
+        })
+        if (!modelCheck.ok) {
+          const detail = capRedactedSingleLine(modelCheck.detail)
+          steps.push({ name: "model-load-check", status: "failed", detail })
+          errors.push(detail)
+          return failWithPartialState(EXIT_ERROR)
+        }
+        steps.push({ name: "model-load-check", status: "ok", detail: capRedactedSingleLine(modelCheck.detail) })
+      } else if (!binResolution.ok) {
+        const msg = `${binResolution.reason} Cannot run isolated \`opencode models\` validation. Install OpenCode or re-run with \`--skip-model-check\`.`
+        steps.push({ name: "model-load-check", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push("Install OpenCode CLI/Desktop or pass `--skip-model-check` to bypass live model validation.")
+        return failWithPartialState(EXIT_ERROR)
+      } else {
+        const modelCheck = verifyIsolatedModelLoad({
+          site,
+          configPath: stagedConfigPath,
+          configDir,
+          opencodeBin: binResolution.path,
+          checkoutDir,
+        })
+        if (!modelCheck.ok) {
+          steps.push({ name: "model-load-check", status: "failed", detail: modelCheck.detail })
+          errors.push(modelCheck.detail)
+          return failWithPartialState(EXIT_ERROR)
+        }
+        steps.push({ name: "model-load-check", status: "ok", detail: modelCheck.detail })
+      }
+    } else {
+      steps.push({
+        name: "model-load-check",
+        status: "skipped",
+        detail: "Skipped model load check (--skip-model-check).",
+      })
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Automatic private pre-cutover backups (safe symlink inspection)
+    // -------------------------------------------------------------------------
+    previousConfigText = isRegularFile(liveConfigPath) ? readSafeTextFile(liveConfigPath, configDir) : null
+    const backupDir = join(configDir, "backups", "pre-cutover")
+
+    const legacyMigrationWillOccur =
+      previousConfigText !== null &&
+      sha256Text(previousConfigText) !== compiledConfigHash &&
+      legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+
+    const maybeBackup = (
+      originalPath: string,
+      nextContent: string,
+      previousManagedHash: string | null | undefined,
+      backupFilename: string,
+      forceBackup = false,
+    ): void => {
+      const st = lstatSync(originalPath, { throwIfNoEntry: false })
+      if (st === undefined) return
+
+      if (st.isSymbolicLink()) {
+        const rawTarget = readlinkSync(originalPath)
+        const resolvedTarget = resolve(dirname(originalPath), rawTarget)
+        if (isInsideSecretsDir(resolvedTarget, configDir)) {
+          throw new Error(
+            `Refusing to cut over ${originalPath}: symlink points inside secrets directory (${resolvedTarget}).`,
+          )
+        }
+        assertPathOutsideSecrets(originalPath, configDir)
+        const targetStat = statSync(originalPath, { throwIfNoEntry: false })
+        if (targetStat !== undefined && !targetStat.isFile()) {
+          throw new Error(
+            `Refusing to cut over ${originalPath}: symlink target ${resolvedTarget} is not a regular file.`,
+          )
+        }
+        if (!dryRun) {
+          assertSafeBackupDir(backupDir, configDir)
+        }
+        const record = createPrivateBackup(originalPath, backupDir, backupFilename, { configDir, dryRun })
+        backups.push(record)
+        return
+      }
+
+      if (!st.isFile()) {
+        throw new Error(`Refusing to replace ${originalPath}: path exists and is not a regular file.`)
+      }
+
+      const currentHash = sha256SafeFile(originalPath, configDir)
+      const nextHash = sha256Text(nextContent)
+      if (currentHash === nextHash) return
+      if (
+        !forceBackup &&
+        typeof previousManagedHash === "string" &&
+        previousManagedHash.length > 0 &&
+        currentHash === previousManagedHash
+      ) {
+        return
+      }
+      if (!dryRun) {
+        assertSafeBackupDir(backupDir, configDir)
+      }
+      const record = createPrivateBackup(originalPath, backupDir, backupFilename, { configDir, dryRun })
+      backups.push(record)
+    }
+
+    try {
+      maybeBackup(
+        liveConfigPath,
+        compiled.renderedJsonc,
+        previousState?.hashes.compiledConfig,
+        "opencode.jsonc",
+        legacyMigrationWillOccur,
+      )
+      if (legacyMigrationWillOccur) {
+        const configBackup = backups.find((b) => b.original === liveConfigPath)
+        const priorCommit = previousState?.appliedCommit ?? null
+        const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+        const commitStep =
+          priorCommit !== null
+            ? `git -C ${q(checkoutDir)} checkout ${q(priorCommit)}`
+            : `git -C ${q(checkoutDir)} checkout <pre-workspace-commit>`
+        const patchStep = site.patches === undefined ? "" : `npm --prefix ${q(checkoutDir)} run ${site.patches.applyScript} && `
+        const configStep = configBackup !== undefined ? configBackup.rollbackCommand : `restore ${q(liveConfigPath)}`
+        guidance.push(
+          `Pre-cutover workspace migration backup ${dryRun ? "planned" : "created"}. Full rollback (checkout + plugin sources + config + restart): ${commitStep} && npm --prefix ${q(checkoutDir)} ci --ignore-scripts && ${patchStep}${configStep} && opencode service restart`,
+        )
+      }
+      backups.push(
+        ...backupUnmanagedInstructionFiles({
+          build: instructionsBuild,
+          receiptText: receiptCandidate,
+          configDir,
+          previousState,
+          dryRun,
+        }),
+      )
+    } catch (error) {
+      const msg = `Pre-cutover backup failed: ${messageOf(error)}`
+      steps.push({ name: "pre-cutover-backup", status: "failed", detail: msg })
+      errors.push(msg)
+      return failWithPartialState(EXIT_ERROR)
+    }
+
+    if (backups.length > 0) {
+      steps.push({
+        name: "pre-cutover-backup",
+        status: dryRun ? "planned" : "changed",
+        detail: `${dryRun ? "Would back up" : "Backed up"} ${backups.length} existing file(s) under ${backupDir}.`,
+      })
+    } else {
+      steps.push({ name: "pre-cutover-backup", status: "ok", detail: "No unmanaged files require pre-cutover backup." })
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 6: Reconcile helpers, CLI shims, skills, desktop overrides & atomic swaps
+    // -------------------------------------------------------------------------
+    const targetBinDir = options.binDir !== undefined ? resolve(options.binDir) : defaultBinDir(manifest.homeDir)
+    const canonicalOverrideTarget = resolve(
+      defaultOverrideTarget(manifest.platform, process.env, manifest.homeDir),
+    )
+    const removalContext: RemoveArtifactContext = {
+      configDir,
+      checkoutDir,
+      ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+      ...(site.pluginPaths !== undefined ? { pluginPaths: site.pluginPaths } : {}),
+      ...(site.extraShims !== undefined ? { extraShims: site.extraShims } : {}),
+      binDir: targetBinDir,
+      desktopOverrideTarget: canonicalOverrideTarget,
+      platform: manifest.platform,
+      dryRun,
+      ...(site.legacyOwners !== undefined ? { legacyOwners: site.legacyOwners } : {}),
+      deps: {
+        uninstallCliShims: runUninstallShims,
+        uninstallSkills: runUninstallSkills,
+        removeContextGauge: runRemoveDesktopOverride,
+        diffDesktopOverride: runDiffDesktopOverride,
+      },
+    }
+
+    // 6a. Native helpers
+    if (requiredHelperIds.length === 0) {
+      steps.push({ name: "native-helpers", status: "skipped", detail: "No native helpers required for this host." })
+    } else {
+      let helperCheckPlanned = false
+      let checkRes: Awaited<ReturnType<typeof checkNativeHelpers>> | null = null
+      try {
+        checkRes = await runCheckHelpers({
+          checkoutDir,
+          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+          ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
+          platform: manifest.platform,
+          arch: manifest.arch,
+          surface: manifest.surface,
+          ids: requiredHelperIds,
+        })
+      } catch (error) {
+        if (dryRun && !existsSync(nodeModulesPath) && isModuleNotFoundError(error)) {
+          helperCheckPlanned = true
+          helpersChanged = true
+          steps.push({
+            name: "native-helpers",
+            status: "planned",
+            detail: "Would check/build native helpers after npm install.",
+          })
+        } else {
+          const msg = `Failed to check native helper(s): ${messageOf(error)}`
+          steps.push({ name: "native-helpers", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+      }
+
+      if (!helperCheckPlanned && checkRes !== null) {
+        const staleIds: NativeHelperId[] = []
+        for (const entry of checkRes.helpers) {
+          if (entry.status === "up-to-date") {
+            const digest = entry.binarySha256 ?? entry.sourceSha256
+            if (digest !== null) helperHashes[entry.id] = digest
+          } else if (entry.status !== "not-applicable") {
+            staleIds.push(entry.id)
+          }
+        }
+        if (staleIds.length === 0) {
+          steps.push({ name: "native-helpers", status: "ok", detail: "All required native helpers are up to date." })
+        } else if (dryRun) {
+          helpersChanged = true
+          steps.push({
+            name: "native-helpers",
+            status: "planned",
+            detail: `Would build native helper(s): ${staleIds.join(", ")}.`,
+          })
+        } else {
+          const built = await runBuildHelpers({
+            checkoutDir,
+            ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+            ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
+            platform: manifest.platform,
+            arch: manifest.arch,
+            surface: manifest.surface,
+            ids: staleIds,
+          })
+          for (const entry of built.helpers) {
+            const digest = entry.binarySha256 ?? entry.sourceSha256
+            if (digest !== null) helperHashes[entry.id] = digest
+            if (entry.built) helpersChanged = true
+          }
+          if (!built.ok) {
+            const failedDetails = built.helpers
+              .filter((h) => h.status !== "up-to-date" && h.status !== "not-applicable")
+              .map((h) => `${h.id}: ${h.detail}`)
+            const msg = `Failed to build native helper(s): ${failedDetails.join("; ")}`
+            steps.push({ name: "native-helpers", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+          steps.push({
+            name: "native-helpers",
+            status: helpersChanged ? "changed" : "ok",
+            detail: helpersChanged
+              ? `Built native helper(s): ${built.helpers.filter((h) => h.built).map((h) => h.id).join(", ")}.`
+              : "All required native helpers are up to date.",
+          })
+        }
+      }
+    }
+
+    // 6b. CLI shims (always includes oc-sync; reconciles removed shims via shared removeManagedArtifact)
+    const requestedShimSet = new Set<string>(requestedShimIds)
+    const retiredShimArtifacts = (previousState?.managedArtifacts ?? []).filter(
+      (artifact) =>
+        artifact.kind === "cli-shim" && (typeof artifact.id !== "string" || !requestedShimSet.has(artifact.id)),
+    )
+
+    if (dryRun) {
+      const checkRes = checkCliShims({
+        stockLauncher: site.stockLauncher,
+        legacyMarkerPrefixes: site.legacyOwners?.shimMarkerPrefixes,
+        extraShims: site.extraShims,
+        checkoutDir,
+        binDir: targetBinDir,
+        ids: requestedShimIds,
+        platform: manifest.platform,
+        nodePath: shimNodePath,
+      })
+      const hardErrors = checkRes.shims.filter(
+        (s) => s.status === "conflict" || s.status === "missing-target",
+      )
+      if (hardErrors.length > 0) {
+        const msg = `CLI shim preflight failed: ${hardErrors.map((s) => s.detail).join("; ")}`
+        steps.push({ name: "cli-shims", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+      const needsInstall = checkRes.shims.filter(
+        (s) => s.status === "missing" || s.status === "stale" || s.status === "legacy-symlink",
+      )
+      for (const entry of checkRes.shims) {
+        if (entry.receipt !== null) shimHashes[entry.id] = entry.receipt.combinedSha256
+      }
+      const plannedRemovals: string[] = []
+      for (const retired of retiredShimArtifacts) {
+        const action = removeManagedArtifact(retired, removalContext)
+        if (action.status === "planned") {
+          const label = retired.id ?? retired.path
+          if (!plannedRemovals.includes(label)) plannedRemovals.push(label)
+        } else if (action.status === "refused") {
+          guidance.push(`Would retain receipt for retired CLI shim ${retired.id ?? retired.path}: ${action.detail}`)
+        }
+      }
+      const planParts: string[] = []
+      if (needsInstall.length > 0) {
+        planParts.push(`Would reconcile CLI shim(s): ${needsInstall.map((s) => s.id).join(", ")}`)
+      }
+      if (plannedRemovals.length > 0) {
+        planParts.push(`Would remove no-longer-required CLI shim(s): ${plannedRemovals.join(", ")}`)
+      }
+      steps.push({
+        name: "cli-shims",
+        status: planParts.length > 0 ? "planned" : "ok",
+        detail: planParts.length > 0 ? `${planParts.join("; ")}.` : "All required CLI shims are up to date.",
+      })
+    } else {
+      let installed: ReturnType<typeof installCliShims>
+      try {
+        installed = runInstallShims({
+          stockLauncher: site.stockLauncher,
+          legacyMarkerPrefixes: site.legacyOwners?.shimMarkerPrefixes,
+          extraShims: site.extraShims,
+          checkoutDir,
+          binDir: targetBinDir,
+          ids: requestedShimIds,
+          platform: manifest.platform,
+          nodePath: shimNodePath,
+        })
+      } catch (error) {
+        const msg = `Failed to install CLI shims: ${messageOf(error)}`
+        steps.push({ name: "cli-shims", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+      let shimsUpdated = false
+      for (const entry of installed.shims) {
+        if (entry.status === "installed" || entry.status === "updated" || entry.status === "migrated") {
+          shimsUpdated = true
+          mutatedArtifacts = true
+        }
+        if (entry.receipt !== null) {
+          shimHashes[entry.id] = entry.receipt.combinedSha256
+          for (const file of entry.receipt.files) {
+            managedArtifacts.push({
+              kind: "cli-shim",
+              id: entry.id,
+              path: file.path,
+              sha256: file.sha256,
+            })
+          }
+        }
+      }
+      if (!installed.ok) {
+        const failed = installed.shims.filter(
+          (s) => s.status === "conflict" || s.status === "missing-target",
+        )
+        const msg = `CLI shim installation failed: ${failed.map((s) => s.detail).join("; ")}`
+        steps.push({ name: "cli-shims", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+
+      const removedShimsDone: string[] = []
+      for (const retired of retiredShimArtifacts) {
+        const action = removeManagedArtifact(retired, removalContext)
+        if (action.status === "removed") {
+          shimsUpdated = true
+          mutatedArtifacts = true
+          retiredArtifactKeys.add(artifactKey(retired))
+          const label = retired.id ?? retired.path
+          if (!removedShimsDone.includes(label)) removedShimsDone.push(label)
+        } else if (action.status === "skipped") {
+          retiredArtifactKeys.add(artifactKey(retired))
+        } else if (action.status === "refused") {
+          managedArtifacts.push(retired)
+          guidance.push(`Retained receipt for retired CLI shim ${retired.id ?? retired.path}: ${action.detail}`)
+        }
+      }
+
+      steps.push({
+        name: "cli-shims",
+        status: shimsUpdated ? "changed" : "ok",
+        detail: shimsUpdated
+          ? `Reconciled CLI shims in ${targetBinDir}${removedShimsDone.length > 0 ? ` (removed: ${removedShimsDone.join(", ")})` : ""}.`
+          : "All required CLI shims are up to date.",
+      })
+    }
+
+    // 6c. Skills (reconciles removed skills via shared removeManagedArtifact)
+    const requiredSkillNames = compiled.requiredSkills.map((skill) => skill.id)
+    const requiredSkillSet = new Set<string>(requiredSkillNames)
+    const retiredSkillArtifacts = (previousState?.managedArtifacts ?? []).filter(
+      (artifact) =>
+        artifact.kind === "skill" && (typeof artifact.id !== "string" || !requiredSkillSet.has(artifact.id)),
+    )
+
+    if (requiredSkillNames.length === 0 && retiredSkillArtifacts.length === 0) {
+      steps.push({ name: "skills", status: "skipped", detail: "No skills required by active packs." })
+    } else if (dryRun) {
+      let needsSyncNames: string[] = []
+      if (requiredSkillNames.length > 0) {
+        const checkRes = checkSkills({
+          checkoutDir,
+          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+          configDir,
+          skills: requiredSkillNames,
+          platform: manifest.platform,
+          legacyManagedBy: site.legacyOwners?.skillManagedBy,
+        })
+        const hardErrors = checkRes.skills.filter(
+          (s) => s.status === "missing-source" || s.status === "conflict" || s.status === "locally-modified",
+        )
+        if (hardErrors.length > 0) {
+          const msg = `Skills preflight failed: ${hardErrors.map((s) => s.detail).join("; ")}`
+          steps.push({ name: "skills", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+        needsSyncNames = checkRes.skills
+          .filter((s) => s.status === "missing" || s.status === "stale")
+          .map((s) => s.name)
+        for (const entry of checkRes.skills) {
+          if (entry.sourceSha256 !== null) skillHashes[entry.name] = entry.sourceSha256
+        }
+      }
+      const plannedSkillRemovals: string[] = []
+      for (const retired of retiredSkillArtifacts) {
+        const action = removeManagedArtifact(retired, removalContext)
+        if (action.status === "planned") {
+          const label = retired.id ?? retired.path
+          if (!plannedSkillRemovals.includes(label)) plannedSkillRemovals.push(label)
+        } else if (action.status === "refused") {
+          guidance.push(`Would retain receipt for retired skill ${retired.id ?? retired.path}: ${action.detail}`)
+        }
+      }
+      const planParts: string[] = []
+      if (needsSyncNames.length > 0) {
+        skillsChanged = true
+        planParts.push(`Would sync skill(s): ${needsSyncNames.join(", ")}`)
+      }
+      if (plannedSkillRemovals.length > 0) {
+        skillsChanged = true
+        planParts.push(`Would remove no-longer-required skill(s): ${plannedSkillRemovals.join(", ")}`)
+      }
+      steps.push({
+        name: "skills",
+        status: planParts.length > 0 ? "planned" : "ok",
+        detail: planParts.length > 0 ? `${planParts.join("; ")}.` : "All required skills are up to date.",
+      })
+    } else {
+      let syncedCount = 0
+      let syncedSkillsDir = join(configDir, "skills")
+      if (requiredSkillNames.length > 0) {
+        const synced = runSyncSkills({
+          checkoutDir,
+          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+          configDir,
+          skills: requiredSkillNames,
+          platform: manifest.platform,
+          legacyManagedBy: site.legacyOwners?.skillManagedBy,
+        })
+        syncedCount = synced.skills.length
+        syncedSkillsDir = synced.skillsDir
+        for (const entry of synced.skills) {
+          if (entry.status === "linked" || entry.status === "copied" || entry.status === "updated") {
+            skillsChanged = true
+            mutatedArtifacts = true
+          }
+          if (
+            entry.status === "linked" ||
+            entry.status === "copied" ||
+            entry.status === "updated" ||
+            entry.status === "up-to-date"
+          ) {
+            if (entry.sourceSha256 !== null) {
+              skillHashes[entry.name] = entry.sourceSha256
+            }
+            managedArtifacts.push({
+              kind: "skill",
+              id: entry.name,
+              path: entry.destPath,
+              ...(entry.sourceSha256 !== null ? { sha256: entry.sourceSha256 } : {}),
+              ...(entry.mode !== null ? { mode: entry.mode } : {}),
+            })
+          }
+        }
+        if (!synced.ok) {
+          const failed = synced.skills.filter(
+            (s) => s.status === "missing-source" || s.status === "conflict" || s.status === "locally-modified",
+          )
+          const msg = `Skills sync failed: ${failed.map((s) => s.detail).join("; ")}`
+          steps.push({ name: "skills", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+      }
+
+      const removedSkillsDone: string[] = []
+      for (const retired of retiredSkillArtifacts) {
+        const action = removeManagedArtifact(retired, removalContext)
+        if (action.status === "removed") {
+          skillsChanged = true
+          mutatedArtifacts = true
+          retiredArtifactKeys.add(artifactKey(retired))
+          const label = retired.id ?? retired.path
+          if (!removedSkillsDone.includes(label)) removedSkillsDone.push(label)
+        } else if (action.status === "skipped") {
+          retiredArtifactKeys.add(artifactKey(retired))
+        } else if (action.status === "refused") {
+          managedArtifacts.push(retired)
+          guidance.push(`Retained receipt for retired skill ${retired.id ?? retired.path}: ${action.detail}`)
+        }
+      }
+
+      steps.push({
+        name: "skills",
+        status: skillsChanged ? "changed" : "ok",
+        detail: skillsChanged
+          ? `Synced ${syncedCount} skill(s) in ${syncedSkillsDir}${removedSkillsDone.length > 0 ? ` (removed: ${removedSkillsDone.join(", ")})` : ""}.`
+          : "All required skills are up to date.",
+      })
+    }
+
+    // 6d. Desktop overrides (context-gauge; reconciles removal via shared removeManagedArtifact)
+    const previousDesktopArtifact = (previousState?.managedArtifacts ?? []).find(
+      (artifact) => artifact.kind === "desktop-override" && artifact.id === "context-gauge",
+    )
+
+    if (compiled.requiredDesktopOverrides.includes("context-gauge")) {
+      const sourceDir =
+        site.pluginPaths !== undefined && Object.hasOwn(site.pluginPaths, "context-gauge")
+          ? join(pluginDir(checkoutDir, "context-gauge", undefined, extendPluginPaths(site.pluginPaths)), "gui")
+          : join(pluginDir(toolkitDir, "context-gauge"), "gui")
+      const existingOverrideStat = lstatSync(canonicalOverrideTarget, { throwIfNoEntry: false })
+      if (
+        existingOverrideStat !== undefined &&
+        (existingOverrideStat.isSymbolicLink() || !existingOverrideStat.isDirectory())
+      ) {
+        const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: target is a symlink or not a directory.`
+        steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+      const legacyContextGaugeMarkers = site.legacyOwners?.contextGaugeMarkers
+      const diff = runDiffDesktopOverride(sourceDir, canonicalOverrideTarget, {
+        legacyMarkers: legacyContextGaugeMarkers,
+      })
+      if (!diff.installed) {
+        if (existingOverrideStat !== undefined) {
+          let existingEntries: string[] = []
+          try {
+            existingEntries = readdirSync(canonicalOverrideTarget)
+          } catch {
+            existingEntries = []
+          }
+          if (existingEntries.length > 0 && !diff.hasMarker) {
+            const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: nonempty directory is missing installer marker ${OVERRIDE_MARKER_FILE}.`
+            steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+          if (diff.extra.length > 0) {
+            const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: directory contains unmanaged extra file(s): ${diff.extra.join(", ")}.`
+            steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+          if (previousDesktopArtifact?.sha256 !== undefined) {
+            let currentOverrideSha: string
+            try {
+              currentOverrideSha = hashDirectory(canonicalOverrideTarget)
+            } catch (error) {
+              const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: failed to verify directory contents (${messageOf(error)}).`
+              steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+              errors.push(msg)
+              return failWithPartialState(EXIT_ERROR)
+            }
+            if (currentOverrideSha.toLowerCase() !== previousDesktopArtifact.sha256.toLowerCase()) {
+              const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: existing override files were modified outside oc-sync.`
+              steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+              errors.push(msg)
+              return failWithPartialState(EXIT_ERROR)
+            }
+          } else if (diff.changed.length > 0) {
+            const msg = `Refusing to replace Desktop context-gauge override at ${canonicalOverrideTarget}: existing override directory has modified file(s) (${diff.changed.join(", ")}) without a matching sync-state.json digest.`
+            steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+        }
+        if (dryRun) {
+          desktopOverrideChanged = true
+          steps.push({
+            name: "desktop-overrides",
+            status: "planned",
+            detail: `Would install Desktop context-gauge override at ${canonicalOverrideTarget}.`,
+          })
+        } else {
+          try {
+            const detail = runInstallDesktopOverride({
+              repository: checkoutDir,
+              sourceDir,
+              targetDir: canonicalOverrideTarget,
+              allowWorktree: true,
+              legacyMarkers: legacyContextGaugeMarkers,
+              allowLegacyChanges: previousDesktopArtifact?.sha256 !== undefined,
+            })
+            desktopOverrideChanged = true
+            mutatedArtifacts = true
+            steps.push({ name: "desktop-overrides", status: "changed", detail })
+          } catch (error) {
+            const msg = `Failed to install Desktop context-gauge override: ${messageOf(error)}`
+            steps.push({ name: "desktop-overrides", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+        }
+      } else {
+        steps.push({
+          name: "desktop-overrides",
+          status: "ok",
+          detail: `Desktop context-gauge override at ${canonicalOverrideTarget} is up to date.`,
+        })
+      }
+
+      let overrideDirSha: string | undefined
+      const targetStat = lstatSync(canonicalOverrideTarget, { throwIfNoEntry: false })
+      if (targetStat !== undefined && !targetStat.isSymbolicLink() && targetStat.isDirectory()) {
+        try {
+          overrideDirSha = hashDirectory(canonicalOverrideTarget)
+        } catch {
+          overrideDirSha = undefined
+        }
+      }
+      desktopOverrideHashes["context-gauge"] =
+        overrideDirSha ??
+        sha256Text(JSON.stringify({ sourceDir, targetDir: canonicalOverrideTarget, installed: true }))
+      if (!dryRun) {
+        managedArtifacts.push({
+          kind: "desktop-override",
+          id: "context-gauge",
+          path: canonicalOverrideTarget,
+          ...(overrideDirSha !== undefined ? { sha256: overrideDirSha } : {}),
+        })
+      }
+    } else if (previousDesktopArtifact !== undefined) {
+      const action = removeManagedArtifact(previousDesktopArtifact, removalContext)
+      if (action.status === "planned") {
+        desktopOverrideChanged = true
+        steps.push({
+          name: "desktop-overrides",
+          status: "planned",
+          detail: action.detail,
+        })
+      } else if (action.status === "removed") {
+        desktopOverrideChanged = true
+        mutatedArtifacts = true
+        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact))
+        steps.push({ name: "desktop-overrides", status: "changed", detail: action.detail })
+      } else if (action.status === "skipped") {
+        retiredArtifactKeys.add(artifactKey(previousDesktopArtifact))
+        steps.push({ name: "desktop-overrides", status: "ok", detail: action.detail })
+      } else {
+        managedArtifacts.push(previousDesktopArtifact)
+        guidance.push(`Retained receipt for retired Desktop override: ${action.detail}`)
+        steps.push({
+          name: "desktop-overrides",
+          status: "ok",
+          detail: `Refused to auto-remove Desktop override (${action.detail}).`,
+        })
+      }
+    } else {
+      steps.push({
+        name: "desktop-overrides",
+        status: "skipped",
+        detail: "No Desktop overrides required by active packs.",
+      })
+    }
+
+    // 6e. Atomic swap of staged opencode.jsonc (symlinks are ALWAYS replaced)
+    const existingConfigHash = isRegularFile(liveConfigPath) ? sha256SafeFile(liveConfigPath, configDir) : null
+    if (existingConfigHash === compiledConfigHash) {
+      configChanged = false
+      steps.push({ name: "opencode-config", status: "ok", detail: "opencode.jsonc is already up to date." })
+    } else if (dryRun) {
+      configChanged = true
+      steps.push({
+        name: "opencode-config",
+        status: "planned",
+        detail: `Would update ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`,
+      })
+    } else {
+      try {
+        renameSync(stagedConfigPath, liveConfigPath)
+      } catch (error) {
+        const msg = `Failed to write ${liveConfigPath}: ${messageOf(error)}`
+        steps.push({ name: "opencode-config", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+      configChanged = true
+      configWritten = true
+      mutatedArtifacts = true
+      steps.push({
+        name: "opencode-config",
+        status: "changed",
+        detail: `Wrote ${liveConfigPath} (${compiledConfigHash.slice(0, 12)}).`,
+      })
+    }
+  } finally {
+    if (lstatSync(stagedConfigPath, { throwIfNoEntry: false }) !== undefined) {
+      rmSync(stagedConfigPath, { force: true })
+    }
+  }
+
+  managedArtifacts.push({
+    kind: "opencode-config",
+    path: liveConfigPath,
+    sha256: compiledConfigHash,
+  })
+
+  // 6f. Instructions (AGENTS.md + instruction-install.json) via shared atomic helper
+  let reconciledInstructions: ReconcileInstructionsResult
+  try {
+    reconciledInstructions = reconcileInstructions({
+      build: instructionsBuild,
+      configDir,
+      revision: appliedCommit,
+      dryRun,
+      skipBackup: true,
+      updateSyncState: false,
+      previousState,
+      receiptText: receiptCandidate,
+    })
+  } catch (error) {
+    const msg = `Failed to reconcile instructions: ${messageOf(error)}`
+    steps.push({ name: "instructions", status: "failed", detail: msg })
+    errors.push(msg)
+    return failWithPartialState(EXIT_ERROR)
+  }
+  instructionsHash = reconciledInstructions.agentsHash
+  instructionsChanged = reconciledInstructions.agentsChanged
+  if (!reconciledInstructions.agentsChanged) {
+    steps.push({ name: "instructions", status: "ok", detail: "AGENTS.md is already up to date." })
+  } else if (dryRun) {
+    steps.push({
+      name: "instructions",
+      status: "planned",
+      detail: `Would update ${reconciledInstructions.agentsPath} (${instructionsHash.slice(0, 12)}).`,
+    })
+  } else {
+    instructionsWritten = true
+    mutatedArtifacts = true
+    steps.push({
+      name: "instructions",
+      status: "changed",
+      detail: `Wrote ${reconciledInstructions.agentsPath} (${instructionsHash.slice(0, 12)}).`,
+    })
+  }
+  if (reconciledInstructions.receiptChanged && !dryRun) {
+    mutatedArtifacts = true
+  }
+  steps.push({
+    name: "instruction-receipt",
+    status: !reconciledInstructions.receiptChanged ? "ok" : dryRun ? "planned" : "changed",
+    detail: !reconciledInstructions.receiptChanged
+      ? "instruction-install.json is already up to date."
+      : `${dryRun ? "Would record" : "Recorded"} installed instructions in ${reconciledInstructions.receiptPath}.`,
+  })
+  managedArtifacts.push(...reconciledInstructions.managedArtifacts)
+
+  // Preserve opt-in scheduled-check receipts across `oc-sync apply` (apply never installs or removes them).
+  for (const artifact of previousState?.managedArtifacts ?? []) {
+    if (artifact.kind === "scheduled-check") {
+      managedArtifacts.push(artifact)
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 7: Safe activation, combined pendingRestart tracking & sync-state.json
+  // -------------------------------------------------------------------------
+  const hashes: SyncHashes = {
+    lockfile: currentLockfileHash,
+    patches: patchesHash,
+    helpers: helperHashes,
+    skills: skillHashes,
+    shims: shimHashes,
+    desktopOverrides: desktopOverrideHashes,
+    compiledConfig: compiledConfigHash,
+    instructions: instructionsHash,
+  }
+
+  const buildSyncState = (pending: PendingRestart | null): SyncState => ({
+    schemaVersion: SYNC_STATE_SCHEMA_VERSION,
+    appliedCommit,
+    installedOpencodeVersion: getOpencodeVersion(),
+    knownPacks: [...site.packs.keys()].sort(),
+    hashes,
+    managedArtifacts,
+    pendingRestart: pending,
+  })
+
+  const servicePackChanged =
+    configChanged && servicePackConfigChanged(previousConfigText, compiled, previousState, site)
+  const legacyPluginLayoutMigrated =
+    configChanged && legacyPluginUrlsMigrated(previousConfigText, compiled, extendPluginPaths(site.pluginPaths))
+
+  const currentNeedsDesktop = desktopOverrideChanged
+  const currentNeedsService =
+    npmChanged || patchesChanged || helpersChanged || servicePackChanged || legacyPluginLayoutMigrated
+  const currentNeedsReload = configChanged || instructionsChanged || skillsChanged
+
+  const prevPending = previousState?.pendingRestart ?? null
+  const prevNeedsService = prevPending?.level === "service" || prevPending?.level === "service+desktop"
+  const prevNeedsDesktop = prevPending?.level === "desktop" || prevPending?.level === "service+desktop"
+
+  const needsService = currentNeedsService || prevNeedsService
+  const needsDesktop = currentNeedsDesktop || prevNeedsDesktop
+
+  const shouldAttemptRestartFlow =
+    currentNeedsService ||
+    currentNeedsDesktop ||
+    (restartRequested && !hotOnly && (needsService || needsDesktop))
+
+  let activation: ActivationLevel = "none"
+  if (needsService && needsDesktop && shouldAttemptRestartFlow) {
+    activation = "service+desktop"
+  } else if (needsService && shouldAttemptRestartFlow) {
+    activation = "service"
+  } else if (needsDesktop && shouldAttemptRestartFlow) {
+    activation = "desktop"
+  } else if (currentNeedsReload) {
+    activation = "reload"
+  }
+
+  let pendingRestart: PendingRestart | null = prevPending
+  const xdgPaths = machinePaths(manifest)
+  const serviceRestartEnv = buildServiceEnv(process.env, {
+    configHome: dirname(xdgPaths.config),
+    dataHome: dirname(xdgPaths.data),
+    stateHome: dirname(xdgPaths.state),
+    cacheHome: dirname(xdgPaths.cache),
+  })
+
+  const desktopReason = currentNeedsDesktop
+    ? "Desktop override changed (restart Desktop and approve the one-time override trust prompt)."
+    : prevNeedsDesktop && prevPending !== null
+      ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
+      : "Desktop restart required."
+  const serviceReason = npmChanged
+    ? "Dependencies were updated via npm install."
+    : patchesChanged
+      ? `${patches.label} patches were applied.`
+      : helpersChanged
+        ? "Native helpers were rebuilt."
+        : servicePackChanged
+          ? "A service-level pack configuration changed."
+          : legacyPluginLayoutMigrated
+            ? "Plugin URLs migrated from plugins/v2/* to workspace packages/*."
+            : prevNeedsService && prevPending !== null
+              ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
+              : "Pending service restart required."
+
+  if (shouldAttemptRestartFlow) {
+    const combinedLevel: "service" | "desktop" | "service+desktop" =
+      needsService && needsDesktop ? "service+desktop" : needsDesktop ? "desktop" : "service"
+    const combinedReason =
+      combinedLevel === "service+desktop"
+        ? mergeRestartReasons([serviceReason, desktopReason], { stripBusyDeferred: true })
+        : combinedLevel === "desktop"
+          ? mergeRestartReasons([desktopReason], { stripBusyDeferred: true })
+          : mergeRestartReasons([serviceReason], { stripBusyDeferred: true })
+    const combinedCommand = buildRestartCommand(combinedLevel)
+
+    if (!needsService && needsDesktop) {
+      // Desktop-only restart: always deferred to the human user.
+      pendingRestart = {
+        level: "desktop",
+        reason: mergeRestartReasons([desktopReason], { stripBusyDeferred: true }),
+        command: buildRestartCommand("desktop"),
+        busySessions: [],
+      }
+      guidance.push(`Restart required (desktop): ${pendingRestart.command}`)
+      steps.push({
+        name: "activation",
+        status: dryRun ? "planned" : "ok",
+        detail: `Recorded pendingRestart (desktop); ${pendingRestart.command}.`,
+      })
+    } else {
+      // needsService is true (either "service" or "service+desktop").
+      const serviceStatus = await runProbeService({
+        stateDir: xdgPaths.state,
+        checkoutDir,
+        configDir,
+      })
+      const busySessions = serviceStatus.state === "running" ? serviceStatus.busySessions : []
+
+      if (serviceStatus.state === "unreachable") {
+        pendingRestart = {
+          level: combinedLevel,
+          reason: mergeRestartReasons([
+            "OpenCode service PID appears alive but HTTP endpoint is unreachable; inspect logs before restarting.",
+            combinedReason,
+          ]),
+          command: combinedCommand,
+          busySessions: [],
+        }
+        guidance.push(`Service is unreachable: verify logs, then run \`${combinedCommand}\`.`)
+        if (restartRequested && !hotOnly && !dryRun) {
+          const msg = "Refusing to restart: OpenCode service appears alive but its HTTP endpoint is unreachable."
+          steps.push({ name: "activation", status: "failed", detail: msg })
+          errors.push(msg)
+          const failedState = buildSyncState(pendingRestart)
+          writeSyncState(configDir, failedState)
+          return failResult(EXIT_ERROR, failedState, pendingRestart, activation)
+        }
+        steps.push({
+          name: "activation",
+          status: dryRun ? "planned" : "ok",
+          detail: "Recorded pendingRestart because live service endpoint is unreachable.",
+        })
+      } else if (
+        hotOnly ||
+        !restartRequested ||
+        (serviceStatus.state === "running" && busySessions.length > 0)
+      ) {
+        if (currentNeedsReload && !dryRun) {
+          try {
+            runTouchConfig(liveConfigPath)
+          } catch {
+            // Non-fatal while restart is already pending.
+          }
+        }
+        pendingRestart = {
+          level: combinedLevel,
+          reason:
+            busySessions.length > 0
+              ? mergeRestartReasons([
+                  combinedReason,
+                  `Deferred because ${busySessions.length} active session(s) are busy.`,
+                ])
+              : combinedReason,
+          command: combinedCommand,
+          busySessions,
+        }
+        guidance.push(`Restart required (${combinedLevel}): run \`${combinedCommand}\` when idle.`)
+        steps.push({
+          name: "activation",
+          status: dryRun ? "planned" : "ok",
+          detail:
+            busySessions.length > 0
+              ? `Deferred restart (${busySessions.length} busy session(s)); recorded pendingRestart (${combinedLevel}).`
+              : `Recorded pendingRestart (${combinedLevel}); run \`${combinedCommand}\` to activate.`,
+        })
+      } else if (dryRun) {
+        steps.push({
+          name: "activation",
+          status: "planned",
+          detail: `Would restart service (${serviceStatus.state === "not-running" ? "service not running" : "0 busy sessions"})${needsDesktop ? "; Desktop restart would remain pending" : ""}.`,
+        })
+      } else {
+        const binResolution = getNativeOpencodeBinResolution()
+        const restarted = await runRestartService({
+          checkoutDir,
+          opencodeBin: binResolution.ok ? binResolution.path : undefined,
+          env: serviceRestartEnv,
+          service: serviceStatus,
+        })
+        if (!restarted.ok) {
+          pendingRestart = {
+            level: combinedLevel,
+            reason: mergeRestartReasons([combinedReason, `Automatic restart failed: ${restarted.detail}`]),
+            command: combinedCommand,
+            busySessions: [],
+          }
+          steps.push({ name: "activation", status: "failed", detail: restarted.detail })
+          errors.push(restarted.detail)
+          guidance.push(`Run \`${combinedCommand}\` manually.`)
+          const failedState = buildSyncState(pendingRestart)
+          writeSyncState(configDir, failedState)
+          return failResult(EXIT_ERROR, failedState, pendingRestart, activation)
+        }
+        // Service restart succeeded: clear the service requirement, preserving desktop if also needed!
+        if (needsDesktop) {
+          pendingRestart = {
+            level: "desktop",
+            reason: mergeRestartReasons([desktopReason], { stripBusyDeferred: true }),
+            command: buildRestartCommand("desktop"),
+            busySessions: [],
+          }
+          guidance.push(`Restart required (desktop): ${pendingRestart.command}`)
+          steps.push({
+            name: "activation",
+            status: "changed",
+            detail: `${restarted.detail} Desktop restart remains pending.`,
+          })
+        } else {
+          pendingRestart = null
+          steps.push({ name: "activation", status: "changed", detail: restarted.detail })
+        }
+      }
+    }
+  } else if (activation === "reload") {
+    if (dryRun) {
+      steps.push({
+        name: "activation",
+        status: "planned",
+        detail:
+          pendingRestart !== null
+            ? `Would nudge opencode.jsonc for hot reload (preserving pending ${pendingRestart.level} restart).`
+            : "Would nudge opencode.jsonc timestamp for hot reload.",
+      })
+    } else {
+      try {
+        runTouchConfig(liveConfigPath)
+        // Clear an older reload-only pendingRestart, but NEVER wipe a pending service/desktop restart!
+        if (pendingRestart?.level === "reload") {
+          pendingRestart = null
+        }
+        steps.push({
+          name: "activation",
+          status: "changed",
+          detail:
+            pendingRestart !== null
+              ? `Nudged opencode.jsonc timestamp for hot reload (preserved pending ${pendingRestart.level} restart).`
+              : "Nudged opencode.jsonc timestamp for hot reload.",
+        })
+      } catch (error) {
+        const msg = `Failed to nudge config for reload: ${messageOf(error)}`
+        steps.push({ name: "activation", status: "failed", detail: msg })
+        errors.push(msg)
+        return failWithPartialState(EXIT_ERROR)
+      }
+    }
+  } else {
+    // activation === "none": preserve any unfulfilled previousState.pendingRestart!
+    steps.push({
+      name: "activation",
+      status: "ok",
+      detail:
+        pendingRestart !== null
+          ? `No new reload or restart required (preserved pending ${pendingRestart.level} restart).`
+          : "No reload or restart required.",
+    })
+  }
+
+  const nextState = buildSyncState(pendingRestart)
+
+  if (!dryRun) {
+    // Only write sync-state.json if state actually changed (preserves zero writes on idempotent second apply!).
+    if (previousState === null || !isDeepStrictEqual(previousState, nextState)) {
+      writeSyncState(configDir, nextState)
+    }
+  }
+
+  return {
+    ok: true,
+    exitCode: EXIT_OK,
+    dryRun,
+    activation,
+    pendingRestart,
+    backups,
+    steps,
+    errors,
+    guidance,
+    newOptionalPacks,
+    state: dryRun ? previousState : nextState,
+  }
+}

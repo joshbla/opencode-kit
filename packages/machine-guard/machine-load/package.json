@@ -1,0 +1,8 @@
+{
+  "name": "local-v2-machine-load",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

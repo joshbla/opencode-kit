@@ -1,0 +1,9 @@
+{
+  "name": "local-v2-agent-compaction",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./rpc": "./rpc.ts"
+  }
+}

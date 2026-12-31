@@ -1,0 +1,32 @@
+{
+  "name": "@opencode-kit/v2-harness",
+  "version": "0.0.0",
+  "description": "Disposable, isolated OpenCode server harness for testing plugins.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/v2-harness"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./client": "./client.ts",
+    "./server": "./server.ts",
+    "./mock-provider": "./mock-provider.ts",
+    "./isolation": "./isolation.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {}
+}

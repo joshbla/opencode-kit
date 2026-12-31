@@ -1,0 +1,8 @@
+{
+  "name": "local-v2-subagent-edits",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "pinnedVersion": "2.7.0",
+  "effectAbi": "4.1.0",
+  "supportedHostRange": ">=2.7.0 <2.8.0",
+  "guiContract": "1.23",
+  "compactionCapsVersion": "2.7.0",
+  "overrides": {
+    "context-gauge": {
+      "pinnedVersion": "2.7.0",
+      "guiContract": "1.23"
+    }
+  },
+  "packages": {
+    "@opencode/plugin": "2.7.0",
+    "@opencode/schema": "2.7.0",
+    "effect": "4.1.0"
+  }
+}

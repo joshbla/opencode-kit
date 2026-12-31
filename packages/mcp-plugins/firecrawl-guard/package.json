@@ -1,0 +1,8 @@
+{
+  "name": "local-v2-firecrawl-guard",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

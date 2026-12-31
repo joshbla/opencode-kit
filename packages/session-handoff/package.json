@@ -1,0 +1,42 @@
+{
+  "name": "@opencode-kit/session-handoff",
+  "version": "0.0.0",
+  "description": "OpenCode plugin that hands long-running work from one top-level chat to a fresh one.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/session-handoff"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./opening": "./handoff-opening.ts",
+    "./handoff": "./handoff.ts",
+    "./rpc": "./rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "*.ts",
+    "gui/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "!gui/tsconfig.json",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/compaction": "0.0.0",
+    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/orchestration": "0.0.0",
+    "@opencode/plugin": "2.7.0",
+    "effect": "4.1.0"
+  }
+}

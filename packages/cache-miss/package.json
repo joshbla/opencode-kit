@@ -1,0 +1,31 @@
+{
+  "name": "@opencode-kit/cache-miss",
+  "version": "0.0.0",
+  "description": "OpenCode plugin that notes in the chat when a model request loses its prompt cache, with the likely cause.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/cache-miss"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0"
+  }
+}

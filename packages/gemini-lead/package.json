@@ -1,0 +1,63 @@
+{
+  "name": "@opencode-kit/gemini-lead",
+  "version": "0.0.0",
+  "description": "OpenCode provider plugin that runs Gemini through the official Antigravity CLI as a chat's agent.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/gemini-lead"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./acp/client": "./acp/client.ts",
+    "./acp/connection": "./acp/connection.ts",
+    "./acp/process": "./acp/process.ts",
+    "./approval": "./approval.ts",
+    "./attachments": "./attachments.ts",
+    "./chat": "./chat.ts",
+    "./config-shield": "./config-shield.ts",
+    "./draining": "./draining.ts",
+    "./foreign-history": "./foreign-history.ts",
+    "./identity": "./identity.ts",
+    "./inputs": "./inputs.ts",
+    "./lead-agent": "./lead-agent.ts",
+    "./notices": "./notices.ts",
+    "./plugin": "./plugin.ts",
+    "./prompt-budget": "./prompt-budget.ts",
+    "./provider-package": "./provider-package.ts",
+    "./questions": "./questions.ts",
+    "./shadow": "./shadow.ts",
+    "./step-writer": "./step-writer.ts",
+    "./sync/catch-up": "./sync/catch-up.ts",
+    "./sync/checkpoints": "./sync/checkpoints.ts",
+    "./sync/decide": "./sync/decide.ts",
+    "./sync/fingerprint": "./sync/fingerprint.ts",
+    "./sync/record": "./sync/record.ts",
+    "./tool-server": "./tool-server.ts"
+  },
+  "files": [
+    "*.ts",
+    "acp/",
+    "sync/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/ai": "2.7.0",
+    "@opencode/plugin": "2.7.0",
+    "@opencode/schema": "2.7.0",
+    "effect": "4.1.0"
+  }
+}

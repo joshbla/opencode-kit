@@ -1,0 +1,39 @@
+{
+  "name": "@opencode-kit/remote-run",
+  "version": "0.0.0",
+  "description": "Command that runs programs in a synced copy of a Git repository on another machine over SSH.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/remote-run"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./cli": "./cli.ts",
+    "./files": "./remote-run-files.ts",
+    "./probe": "./remote-run-probe.ts",
+    "./registry": "./remote-run-registry.ts",
+    "./repo": "./remote-run-repo.ts",
+    "./snapshot": "./remote-run-snapshot.ts",
+    "./ssh": "./remote-run-ssh.ts",
+    "./supervisor": "./remote-run-supervisor.ts"
+  },
+  "bin": {
+    "remote-run": "./cli.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,47 @@
+{
+  "name": "@opencode-kit/orchestration",
+  "version": "0.0.0",
+  "description": "OpenCode plugins for sub-agent lifecycle management, cancellation and change reporting.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/orchestration"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./store": "./orchestration-store.ts",
+    "./handoff-rpc": "./subagent-keep/handoff-rpc.ts",
+    "./edits": "./subagent-edits.ts",
+    "./reporting": "./lead-reporting.ts",
+    "./work": "./orchestration-work.ts",
+    "./pause": "./orchestration-pause.ts",
+    "./orchestration": "./orchestration.ts",
+    "./subagent-keep": "./subagent-keep.ts",
+    "./subagent-cancel": "./subagent-cancel.ts"
+  },
+  "files": [
+    "*.ts",
+    "subagent-cancel/",
+    "subagent-edits/",
+    "subagent-keep/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/elapsed-time": "0.0.0",
+    "@opencode/plugin": "2.7.0",
+    "effect": "4.1.0"
+  }
+}

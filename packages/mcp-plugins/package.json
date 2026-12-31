@@ -1,0 +1,39 @@
+{
+  "name": "@opencode-kit/mcp-plugins",
+  "version": "0.0.0",
+  "description": "OpenCode plugins that improve how agents work with MCP servers.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/mcp-plugins"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./firecrawl-guard": "./firecrawl-guard/firecrawl-guard.ts",
+    "./memory": "./mcp-memory/mcp-memory.ts",
+    "./supabase-rows": "./supabase-rows/supabase-rows.ts"
+  },
+  "files": [
+    "*.ts",
+    "firecrawl-guard/",
+    "mcp-memory/",
+    "supabase-rows/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./packages/context-gauge/gui"
+    },
+    {
+      "path": "./packages/session-channels/gui"
+    },
+    {
+      "path": "./packages/session-handoff/gui"
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "name": "opencode-kit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Modular plugins, command-line tools, skills and declarative machine sync for OpenCode V2.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "boundaries:check": "node scripts/check-workspace-boundaries.ts",
+    "public:check": "node scripts/check-public-readiness.ts",
+    "typecheck": "tsc -b tsconfig.json tsconfig.gui.json",
+    "test": "node scripts/run-tests.ts --tier unit",
+    "test:system": "node scripts/run-tests.ts --tier system",
+    "build": "node scripts/build-public-packages.ts",
+    "pack:verify": "node scripts/verify-public-pack.ts",
+    "changeset": "changeset",
+    "version-packages": "changeset version && npm install --package-lock-only --ignore-scripts",
+    "release": "node scripts/release-public-packages.ts"
+  },
+  "devDependencies": {
+    "@changesets/cli": "3.2.0",
+    "@opencode/plugin": "2.7.0",
+    "@opencode/schema": "2.7.0",
+    "@types/node": "24.13.6",
+    "effect": "4.1.0",
+    "typescript": "5.9.3"
+  }
+}

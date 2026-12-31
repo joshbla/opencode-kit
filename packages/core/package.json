@@ -1,0 +1,53 @@
+{
+  "name": "@opencode-kit/core",
+  "version": "0.0.0",
+  "description": "Shared contracts and runtime helpers for the @opencode-kit OpenCode plugins.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./messages": "./messages.ts",
+    "./capabilities": "./capabilities.ts",
+    "./provider-capabilities": "./provider-capabilities.ts",
+    "./model-policy": "./model-policy.ts",
+    "./runtime": "./runtime.ts",
+    "./compat": "./compat.ts",
+    "./instruction-fragments": "./instruction-fragments.ts",
+    "./inventory": "./inventory.ts",
+    "./plugin-paths": "./plugin-paths.ts",
+    "./edit-paths": "./edit-paths.ts",
+    "./ffmpeg": "./ffmpeg.ts",
+    "./service-http": "./service-http.ts",
+    "./orchestration-reports": "./orchestration-reports.ts",
+    "./agy-locations": "./agy-locations.ts",
+    "./automation-prompt": "./automation-prompt.ts",
+    "./compatibility": "./compatibility.ts",
+    "./harness-runtime": "./harness-runtime.ts",
+    "./notice-origin": "./notice-origin.ts",
+    "./openrouter-ask": "./openrouter-ask.ts",
+    "./stock-app": "./stock-app.ts",
+    "./title-state": "./title-state.ts",
+    "./user-attention": "./user-attention.ts"
+  },
+  "files": [
+    "*.ts",
+    "!*.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.7.0",
+    "@opencode/schema": "2.7.0"
+  }
+}

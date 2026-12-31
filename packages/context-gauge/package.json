@@ -1,0 +1,36 @@
+{
+  "name": "@opencode-kit/context-gauge",
+  "version": "0.0.0",
+  "description": "OpenCode Desktop context view override that ignores empty token records when showing context usage.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/context-gauge"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./installer": "./installer.ts"
+  },
+  "files": [
+    "*.ts",
+    "gui/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "!gui/tsconfig.json",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0"
+  }
+}

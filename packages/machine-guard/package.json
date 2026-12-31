@@ -1,0 +1,42 @@
+{
+  "name": "@opencode-kit/machine-guard",
+  "version": "0.0.0",
+  "description": "OpenCode plugins that watch machine load and track which agent owns each running process.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/machine-guard"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./probes": "./machine-load-probes.ts",
+    "./footprint": "./darwin-footprint.ts",
+    "./process-scan": "./process-ownership-scan.ts",
+    "./process-types": "./process-ownership-types.ts",
+    "./machine-load": "./machine-load/machine-load.ts",
+    "./process-ownership": "./process-ownership/process-ownership.ts"
+  },
+  "files": [
+    "*.ts",
+    "*.c",
+    "machine-load/",
+    "process-ownership/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0"
+  }
+}

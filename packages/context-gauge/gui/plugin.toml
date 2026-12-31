@@ -1,0 +1,7 @@
+#:schema ../../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "context"
+name = "Context"
+version = "0.3.0-local.1"
+contract = "1.23"
+description = "Session context header gauge, compact popover, and Context tab that skip all-zero assistant steps"
+entry = "init.js"

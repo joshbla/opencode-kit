@@ -1,0 +1,98 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": ".tsbuild/tooling"
+  },
+  "include": [
+    "scripts/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "./packages/afk"
+    },
+    {
+      "path": "./packages/cache-expiry-alarm"
+    },
+    {
+      "path": "./packages/cache-miss"
+    },
+    {
+      "path": "./packages/compaction"
+    },
+    {
+      "path": "./packages/context-gauge"
+    },
+    {
+      "path": "./packages/core"
+    },
+    {
+      "path": "./packages/done"
+    },
+    {
+      "path": "./packages/efficiency"
+    },
+    {
+      "path": "./packages/elapsed-time"
+    },
+    {
+      "path": "./packages/gemini-lead"
+    },
+    {
+      "path": "./packages/instruction-dedup"
+    },
+    {
+      "path": "./packages/machine-guard"
+    },
+    {
+      "path": "./packages/machine-status"
+    },
+    {
+      "path": "./packages/mcp-plugins"
+    },
+    {
+      "path": "./packages/media"
+    },
+    {
+      "path": "./packages/move-session"
+    },
+    {
+      "path": "./packages/openrouter-reroute"
+    },
+    {
+      "path": "./packages/orchestration"
+    },
+    {
+      "path": "./packages/page"
+    },
+    {
+      "path": "./packages/pdf-text"
+    },
+    {
+      "path": "./packages/playwright-cli"
+    },
+    {
+      "path": "./packages/remote-run"
+    },
+    {
+      "path": "./packages/rename-guard"
+    },
+    {
+      "path": "./packages/rules"
+    },
+    {
+      "path": "./packages/session-channels"
+    },
+    {
+      "path": "./packages/session-handoff"
+    },
+    {
+      "path": "./packages/sync"
+    },
+    {
+      "path": "./packages/title-reminder"
+    },
+    {
+      "path": "./packages/v2-harness"
+    }
+  ]
+}

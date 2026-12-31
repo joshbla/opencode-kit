@@ -1,0 +1,40 @@
+{
+  "name": "@opencode-kit/media",
+  "version": "0.0.0",
+  "description": "OpenCode plugins for local media preparation, visual diffing and window capture.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/media"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./media-prep": "./media-prep/media-prep.ts",
+    "./visual-diff": "./visual-diff/visual-diff.ts",
+    "./window-capture": "./window-capture/window-capture.ts"
+  },
+  "files": [
+    "*.ts",
+    "media-prep/",
+    "visual-diff/",
+    "window-capture/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/core": "0.0.0",
+    "@opencode/plugin": "2.7.0",
+    "effect": "4.1.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "local-v2-process-ownership",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

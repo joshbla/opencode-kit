@@ -1,0 +1,7 @@
+#:schema ../../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "session-handoff"
+name = "Session handoff"
+version = "1.0.0"
+contract = "1.23"
+description = "Open successor chats in background tabs."
+entry = "init.js"

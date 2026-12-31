@@ -1,0 +1,62 @@
+{
+  "name": "@opencode-kit/sync",
+  "version": "0.0.0",
+  "description": "Declarative setup, drift checking and fleet deployment for OpenCode machine configurations.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/joshbla/opencode-kit.git",
+    "directory": "packages/sync"
+  },
+  "homepage": "https://github.com/joshbla/opencode-kit#readme",
+  "bugs": {
+    "url": "https://github.com/joshbla/opencode-kit/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./engine": "./engine/index.ts",
+    "./site": "./site.ts",
+    "./cli": "./cli.ts",
+    "./apply": "./apply.ts",
+    "./check": "./check.ts",
+    "./doctor": "./doctor.ts",
+    "./init": "./init.ts",
+    "./fleet": "./fleet.ts",
+    "./migrations": "./migrations.ts",
+    "./parity": "./parity.ts",
+    "./probes": "./probes.ts",
+    "./schedule": "./schedule.ts",
+    "./state": "./state.ts",
+    "./uninstall": "./uninstall.ts",
+    "./instructions": "./instructions.ts",
+    "./cli-shims": "./cli-shims.ts",
+    "./native-helpers": "./native-helpers.ts",
+    "./skills": "./skills.ts",
+    "./workspace-links": "./workspace-links.ts"
+  },
+  "bin": {
+    "oc-sync": "./cli.ts"
+  },
+  "files": [
+    "*.ts",
+    "engine/",
+    "!*.test.ts",
+    "!**/*.test.ts",
+    "!**/*.system.test.ts",
+    "!synthetic-site.ts",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode-kit/context-gauge": "0.0.0",
+    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/machine-guard": "0.0.0",
+    "@opencode-kit/media": "0.0.0",
+    "@opencode-kit/remote-run": "0.0.0",
+    "@opencode-kit/rules": "0.0.0",
+    "@opencode-kit/v2-harness": "0.0.0"
+  }
+}
