@@ -376,6 +376,20 @@ test("resolveV2Binary resolves across darwin, linux, win32, and fails closed on 
     }),
     "C:\\OpenCode\\opencode.exe",
   )
+  // Windows prefers the bundled Desktop opencode-cli.exe under LOCALAPPDATA over PATH
+  assert.equal(
+    resolveV2Binary({
+      env: {
+        LocalAppData: "C:\\Users\\alice\\AppData\\Local",
+        Path: "C:\\Tools",
+      },
+      platform: "win32",
+      isExecutable: p =>
+        p === "C:\\Users\\alice\\AppData\\Local\\Programs\\@opencode-aidesktop\\opencode-cli.exe"
+        || p === "C:\\Tools\\opencode.exe",
+    }),
+    "C:\\Users\\alice\\AppData\\Local\\Programs\\@opencode-aidesktop\\opencode-cli.exe",
+  )
 
   // Fail closed when nothing matches
   assert.throws(

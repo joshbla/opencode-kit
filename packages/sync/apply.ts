@@ -547,6 +547,20 @@ export function resolveNativeOpencodeBinary(
     }
   }
 
+  // On Windows, honor V2_TEST_APP_PATH first (failing closed when missing), then check the Desktop app's bundled CLI before detectHost()/PATH.
+  if (platform === "win32") {
+    const testApp = readEnvVar(env, "V2_TEST_APP_PATH", platform)
+    if (testApp !== undefined) {
+      const verdict = inspectNativeBinaryCandidate(testApp, resolvedCheckout, platform, stockLauncher)
+      return verdict.ok ? { ok: true, path: verdict.path } : { ok: false, reason: verdict.reason }
+    }
+    const localAppData = readEnvVar(env, "LOCALAPPDATA", platform)
+    if (localAppData !== undefined && win32.isAbsolute(localAppData)) {
+      const found = tryCandidate(win32.join(localAppData, "Programs", "@opencode-aidesktop", "opencode-cli.exe"))
+      if (found !== null) return found
+    }
+  }
+
   // Next consult host detection (still validating it is not an XDG-stripping shim).
   try {
     const hostInfo = defaultDetectHost({ root: resolvedCheckout, platform, env })

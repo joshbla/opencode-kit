@@ -10,7 +10,7 @@ import {
   installContextGauge,
 } from "@opencode-kit/context-gauge/installer"
 import { pluginUrl } from "@opencode-kit/core/plugin-paths"
-import { applyMachine, sanitizeConfigForIsolatedCheck, type ApplyDependencies } from "./apply.ts"
+import { applyMachine, resolveNativeOpencodeBinary, sanitizeConfigForIsolatedCheck, type ApplyDependencies } from "./apply.ts"
 import { runCheck } from "./check.ts"
 import { checkCliShims, hasShimOwnershipMarker, installCliShims, SHIM_MARKER_PREFIX } from "./cli-shims.ts"
 import { runOcSyncCli } from "./cli.ts"
@@ -1147,4 +1147,48 @@ test("compareConfigParity normalizes Windows slash styles and cmd.exe batch-wrap
     { ...denyAllPolicies, plugin: [["file:///srv/repo/.toolkit/packages/afk", { stateFile: "/tmp/a/b" }]] },
   )
   assert.equal(posixBackslash.parityOk, false)
+})
+
+test("resolveNativeOpencodeBinary prefers Windows Desktop opencode-cli.exe over PATH .cmd wrappers", (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows native binary check requires Windows path semantics")
+    return
+  }
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "sync-win-bin-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const localAppData = join(root, "AppData", "Local")
+  const bundledCli = join(localAppData, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
+  const npmBin = join(root, "npm")
+  const cmdShim = join(npmBin, "opencode.cmd")
+  put(bundledCli, "MZ-fake-native-binary-payload")
+  put(cmdShim, "@echo off\r\necho opencode\r\n")
+
+  const resolved = resolveNativeOpencodeBinary(root, {
+    platform: "win32",
+    env: { LOCALAPPDATA: localAppData, PATH: npmBin },
+  })
+  assert.equal(resolved.ok, true)
+  if (resolved.ok) assert.equal(resolved.path, bundledCli)
+
+  const overrideBin = join(root, "override", "opencode-cli.exe")
+  put(overrideBin, "MZ-override-native-binary-payload")
+  const overridden = resolveNativeOpencodeBinary(root, {
+    platform: "win32",
+    env: { V2_TEST_APP_PATH: overrideBin, LOCALAPPDATA: localAppData, PATH: npmBin },
+  })
+  assert.equal(overridden.ok, true)
+  if (overridden.ok) assert.equal(overridden.path, overrideBin)
+
+  const missingOverride = resolveNativeOpencodeBinary(root, {
+    platform: "win32",
+    env: { V2_TEST_APP_PATH: join(root, "missing-override.exe"), LOCALAPPDATA: localAppData, PATH: npmBin },
+  })
+  assert.equal(missingOverride.ok, false)
+
+  const shimOnly = resolveNativeOpencodeBinary(root, {
+    platform: "win32",
+    env: { LOCALAPPDATA: join(root, "MissingLocal"), PATH: npmBin },
+  })
+  assert.equal(shimOnly.ok, false)
+  if (!shimOnly.ok) assert.match(shimOnly.reason, /XDG-stripping launcher\/CLI shim/)
 })

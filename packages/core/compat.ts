@@ -300,6 +300,13 @@ function locateBinary(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: Com
     const bundled = paths.join(MACOS_APP, MACOS_CLI)
     if (fs.isExecutable(bundled)) return { path: bundled }
   }
+  if (platform === "win32") {
+    const local = setting(env, "LOCALAPPDATA", platform)
+    if (local !== undefined && win32.isAbsolute(local)) {
+      const bundled = win32.join(local, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
+      if (fs.isExecutable(bundled)) return { path: bundled }
+    }
+  }
   const names = platform === "win32" ? ["opencode-cli.exe", "opencode.exe", "opencode-cli.cmd", "opencode.cmd"] : ["opencode-cli", "opencode"]
   const search = setting(env, "PATH", platform)
   const directories = search === undefined ? [] : search.split(paths.delimiter)
@@ -321,7 +328,9 @@ function detectSurface(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, fs: Co
   }
   if (platform === "win32") {
     const local = setting(env, "LOCALAPPDATA", platform)
-    return local !== undefined && fs.isFile(win32.join(local, "Programs", "@opencode-aidesktop", "OpenCode.exe")) ? "desktop" : "headless"
+    if (local === undefined || !win32.isAbsolute(local)) return "headless"
+    const dir = win32.join(local, "Programs", "@opencode-aidesktop")
+    return fs.isFile(win32.join(dir, "opencode-desktop.exe")) || fs.isFile(win32.join(dir, "OpenCode.exe")) ? "desktop" : "headless"
   }
   const home = setting(env, "HOME", platform)
   const entries = ["/usr/share/applications", "/usr/local/share/applications", ...(home === undefined ? [] : [posix.join(home, ".local/share/applications")])]

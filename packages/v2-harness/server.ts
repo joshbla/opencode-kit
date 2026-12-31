@@ -81,6 +81,15 @@ export function resolveV2Binary(options: BinaryResolutionOptions = {}): string {
     checked.push(macCandidate)
     if (isExecutable(macCandidate)) return macCandidate
   }
+  if (platform === "win32") {
+    const localKey = Object.keys(env).find(key => key.toUpperCase() === "LOCALAPPDATA")
+    const local = localKey === undefined ? undefined : env[localKey]
+    if (typeof local === "string" && local !== "" && pathWin32.isAbsolute(local)) {
+      const winCandidate = pathWin32.join(local, "Programs", "@opencode-aidesktop", "opencode-cli.exe")
+      checked.push(winCandidate)
+      if (isExecutable(winCandidate)) return winCandidate
+    }
+  }
 
   const pathValue = env.PATH !== undefined ? env.PATH : env.Path
   if (typeof pathValue === "string" && pathValue !== "") {

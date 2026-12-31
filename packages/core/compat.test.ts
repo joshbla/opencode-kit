@@ -200,6 +200,11 @@ test("Windows searches PATH with Windows rules and ignores variable-name case", 
   assert.equal(evaluateCompatibility(manifest, host).status, "ok")
   const app = "C:\\Users\\alice\\AppData\\Local\\Programs\\@opencode-aidesktop\\OpenCode.exe"
   assert.equal(detect("win32", { files: { [app]: "" } }, { env }).surface, "desktop")
+  const desktopExe = "C:\\Users\\alice\\AppData\\Local\\Programs\\@opencode-aidesktop\\opencode-desktop.exe"
+  const bundledCli = "C:\\Users\\alice\\AppData\\Local\\Programs\\@opencode-aidesktop\\opencode-cli.exe"
+  const desktopHost = detect("win32", { files: { [desktopExe]: "" }, executables: [bundledCli, binary] }, { env })
+  assert.equal(desktopHost.surface, "desktop")
+  assert.deepEqual(desktopHost.binary, { status: "found", path: bundledCli, version: "2.7.0" })
 })
 
 test("explicit binaries take precedence and never give way to another one", () => {
