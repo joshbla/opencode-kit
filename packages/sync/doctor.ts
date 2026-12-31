@@ -70,7 +70,7 @@ import {
   sha256Text,
   type SyncState,
 } from "./state.ts"
-import { patchesOf, resolveToolkitDir, type PatchCheckResult, type SyncSite } from "./site.ts"
+import { patchesOf, resolveLegacySkillSourceDirs, resolveToolkitDir, type PatchCheckResult, type SyncSite } from "./site.ts"
 
 export type DoctorCheckStatus = "pass" | "warn" | "fail" | "skip"
 
@@ -707,6 +707,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         skills: compiled.requiredSkills.map((s) => s.id),
         platform: manifest.platform,
         legacyManagedBy: site.legacyOwners?.skillManagedBy,
+        legacySourceDirs: resolveLegacySkillSourceDirs(site.legacyOwners, checkoutDir),
       })
       if (res.ok) {
         checks.push({

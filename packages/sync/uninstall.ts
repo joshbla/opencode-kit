@@ -35,10 +35,11 @@ import {
   hashDirectory,
   hasSkillOwnershipMarker,
   MANAGED_SKILL_MARKER,
+  matchesLegacySkillSource,
   uninstallSkills,
   validateSkillName,
 } from "./skills.ts"
-import { resolveToolkitDir, type SiteLegacyOwners, type SyncSite } from "./site.ts"
+import { resolveLegacySkillSourceDirs, resolveToolkitDir, type SiteLegacyOwners, type SyncSite } from "./site.ts"
 import {
   isInsideOrEqual,
   isProtectedUserPath,
@@ -640,6 +641,7 @@ export function removeManagedArtifact(
     }
 
     const expectedSourceDir = resolve(join(toolkitDir!, "skills", skillName))
+    const legacySourceDirs = resolveLegacySkillSourceDirs(context.legacyOwners, checkoutDir)
     if (st.isSymbolicLink()) {
       let rawTarget: string
       try {
@@ -671,7 +673,10 @@ export function removeManagedArtifact(
           matchesExpectedReal = false
         }
       }
-      if (!matchesExpectedLexical || !matchesExpectedReal) {
+      if (
+        (!matchesExpectedLexical || !matchesExpectedReal) &&
+        !matchesLegacySkillSource(resolvedTarget, skillName, legacySourceDirs, platform)
+      ) {
         return {
           kind: artifact.kind,
           path: canonicalSkillPath,
@@ -742,6 +747,7 @@ export function removeManagedArtifact(
         skills: [skillName],
         platform,
         legacyManagedBy: context.legacyOwners?.skillManagedBy,
+        legacySourceDirs,
       })
       const entry = res.skills[0]
       if (entry === undefined || entry.status === "absent") {

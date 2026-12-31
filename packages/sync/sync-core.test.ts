@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import test, { type TestContext } from "node:test"
 import { createHash } from "node:crypto"
 import { defaultOverrideTarget, installContextGauge } from "@opencode-kit/context-gauge/installer"
@@ -16,7 +16,7 @@ import { initMachine } from "./init.ts"
 import { checkNativeHelpers } from "./native-helpers.ts"
 import { createHostProbes, detectSurface, hasNonEmptySecretFile, isExecutableFile, listPresentSecrets, probeLiveService, readOpencodeLogTail, redactDiagnosticText, resolveOnPath } from "./probes.ts"
 import { genericSite, type SyncSite } from "./site.ts"
-import { checkSkills, syncSkills, uninstallSkills } from "./skills.ts"
+import { checkSkills, hashDirectory, MANAGED_SKILL_MARKER, syncSkills, uninstallSkills } from "./skills.ts"
 import { assertPathOutsideSecrets, assertSafeBackupDir, atomicWriteFile, createPrivateBackup, emptySyncState, machineManifestPath, readSafeTextFile, readSyncState, sha256File, sha256SafeFile, sha256Text, syncStatePath, SyncStateSchemaVersionError, validateSyncState, writeSyncState, type SyncState } from "./state.ts"
 import { uninstallMachine } from "./uninstall.ts"
 
@@ -548,6 +548,201 @@ test("sync, init, doctor, check, skills, native-helpers, and uninstall work in b
 
   await runLifecycle("standalone")
   await runLifecycle("split")
+})
+
+// ---- skills moved to another source root ----
+
+const hostPlatform = process.platform === "darwin" || process.platform === "win32" ? process.platform : "linux"
+const linkType = process.platform === "win32" ? "junction" : "dir"
+
+/** A machine whose skills came from `<checkout>/skills` before the site moved them to `<checkout>/.toolkit/skills`. */
+function movedSkills(t: TestContext) {
+  const root = realpathSync(temporary(t))
+  const homeDir = join(root, "home")
+  const configDir = join(homeDir, ".config", "opencode")
+  const checkoutDir = join(root, "checkout")
+  const toolkitDir = join(checkoutDir, ".toolkit")
+  const oldSource = join(checkoutDir, "skills", "demo-skill")
+  const newSource = join(toolkitDir, "skills", "demo-skill")
+  const dest = join(configDir, "skills", "demo-skill")
+  put(join(oldSource, "SKILL.md"), "# Before\n")
+  put(join(newSource, "SKILL.md"), "# After\n")
+  mkdirSync(dirname(dest), { recursive: true })
+  const options = { checkoutDir, toolkitDir, configDir, skills: ["demo-skill"], platform: hostPlatform, legacyManagedBy: ["old-installer"], legacySourceDirs: [join(checkoutDir, "skills")] } as const
+  const link = (target: string) => symlinkSync(target, dest, linkType)
+  const copy = (managedBy = "oc-sync", sourceDir = oldSource) => {
+    put(join(dest, "SKILL.md"), "# Before\n")
+    put(join(dest, MANAGED_SKILL_MARKER), JSON.stringify({ managedBy, skill: "demo-skill", sourceDir, contentSha256: hashDirectory(oldSource) }))
+  }
+  const removeOldRoot = () => rmSync(join(checkoutDir, "skills"), { recursive: true })
+  return { root, homeDir, configDir, checkoutDir, oldSource, newSource, dest, options, link, copy, removeOldRoot }
+}
+type MovedSkills = ReturnType<typeof movedSkills>
+
+function assertMigrates({ configDir, newSource, dest, options }: MovedSkills): void {
+  assert.equal(checkSkills(options).skills[0].status, "stale")
+  assert.equal(syncSkills(options).skills[0].status, "updated")
+  assert.equal(realpathSync(dest), newSource)
+  assert.equal(readFileSync(join(dest, "SKILL.md"), "utf8"), "# After\n")
+  assert.equal(syncSkills(options).skills[0].status, "up-to-date")
+  assert.equal(checkSkills(options).ok, true)
+  assert.deepEqual(readdirSync(join(configDir, "skills")), ["demo-skill"], "no staged or backup entries remain")
+}
+
+test("skill links and unmodified copies from a previous source root migrate, whether or not it still exists", t => {
+  const installs: ((moved: MovedSkills) => void)[] = [
+    moved => moved.link(moved.oldSource),
+    moved => moved.copy(),
+    moved => moved.copy("old-installer"),
+  ]
+  if (process.platform !== "win32") installs.push(moved => moved.link(relative(dirname(moved.dest), moved.oldSource)))
+  for (const install of installs) {
+    for (const removed of [false, true]) {
+      const moved = movedSkills(t)
+      install(moved)
+      if (removed) moved.removeOldRoot()
+      assertMigrates(moved)
+      if (!removed) assert.equal(readFileSync(join(moved.oldSource, "SKILL.md"), "utf8"), "# Before\n", "the old source is untouched")
+
+      const uninstalled = movedSkills(t)
+      install(uninstalled)
+      if (removed) uninstalled.removeOldRoot()
+      assert.equal(uninstallSkills(uninstalled.options).skills[0].status, "removed")
+      assert.equal(lstatSync(uninstalled.dest, { throwIfNoEntry: false }), undefined)
+    }
+  }
+})
+
+test("a dangling skill link reached through an aliased checkout path still migrates", posixOnly, t => {
+  const moved = movedSkills(t)
+  const alias = join(moved.root, "alias")
+  symlinkSync(moved.checkoutDir, alias)
+  moved.link(join(alias, "skills", "demo-skill"))
+  moved.removeOldRoot()
+  assertMigrates(moved)
+})
+
+test("edited copies, foreign links and undeclared roots are preserved as conflicts", t => {
+  const refuses = (moved: MovedSkills, options: MovedSkills["options"] | Omit<MovedSkills["options"], "legacySourceDirs"> = moved.options) => {
+    for (const run of [checkSkills, syncSkills, uninstallSkills]) {
+      const result = run(options)
+      assert.deepEqual([result.ok, result.skills[0].status], [false, "conflict"], result.skills[0].detail)
+    }
+  }
+  for (const removed of [false, true]) {
+    const edited = movedSkills(t)
+    edited.copy()
+    writeFileSync(join(edited.dest, "SKILL.md"), "# Mine\n")
+    if (removed) edited.removeOldRoot()
+    refuses(edited)
+    assert.equal(readFileSync(join(edited.dest, "SKILL.md"), "utf8"), "# Mine\n")
+  }
+
+  const targets: ((moved: MovedSkills) => string)[] = [
+    moved => join(moved.root, "elsewhere", "demo-skill"),
+    moved => join(moved.checkoutDir, "skills", "other-skill"),
+    moved => join(moved.oldSource, "nested"),
+    moved => join(moved.checkoutDir, "skills-other", "demo-skill"),
+  ]
+  for (const target of targets) {
+    for (const exists of [true, false]) {
+      const foreign = movedSkills(t)
+      if (exists) mkdirSync(target(foreign), { recursive: true })
+      foreign.link(target(foreign))
+      const before = readlinkSync(foreign.dest)
+      refuses(foreign)
+      assert.equal(readlinkSync(foreign.dest), before)
+    }
+  }
+
+  const unknownOwner = movedSkills(t)
+  unknownOwner.copy("someone-else")
+  refuses(unknownOwner)
+  const foreignCopy = movedSkills(t)
+  foreignCopy.copy("oc-sync", join(foreignCopy.root, "elsewhere", "demo-skill"))
+  refuses(foreignCopy)
+
+  const undeclared = movedSkills(t)
+  undeclared.link(undeclared.oldSource)
+  const { legacySourceDirs: _, ...withoutLegacy } = undeclared.options
+  refuses(undeclared, withoutLegacy)
+})
+
+test("Windows rules ignore case and fall back to a managed copy when a junction fails", posixOnly, t => {
+  const failJunction = (code: string) => () => { throw Object.assign(new Error(code), { code }) }
+  for (const install of [(moved: MovedSkills) => moved.link(join(moved.checkoutDir, "SKILLS", "Demo-Skill")), (moved: MovedSkills) => moved.copy()]) {
+    const moved = movedSkills(t)
+    install(moved)
+    moved.removeOldRoot()
+    const options = { ...moved.options, platform: "win32" as const }
+    assert.equal(checkSkills(options).skills[0].status, "stale")
+    assert.throws(() => syncSkills({ ...options, createJunction: failJunction("EIO") }), { code: "EIO" })
+    assert.equal(checkSkills(options).skills[0].status, "stale", "a failed migration leaves the destination alone")
+    const synced = syncSkills({ ...options, createJunction: failJunction("EPERM") })
+    assert.deepEqual([synced.skills[0].status, synced.skills[0].mode], ["updated", "copy"])
+    assert.equal(readFileSync(join(moved.dest, "SKILL.md"), "utf8"), "# After\n")
+    assert.equal(checkSkills(options).ok, true)
+    assert.deepEqual(readdirSync(dirname(moved.dest)), ["demo-skill"])
+  }
+})
+
+test("apply, doctor and uninstall honour a site's previous skill source roots", async t => {
+  const probes: CompileProbes = { hasBinary: () => false, resolveBinary: () => undefined, hasSecret: () => false }
+  const pack = definePack({
+    id: "demo",
+    description: "Installs one skill.",
+    activation: "required",
+    platforms: PLATFORMS,
+    surfaces: SURFACES,
+    restartClass: "reload",
+    validateOptions: input => parseOptions(input, {}),
+    skills: () => [{ id: "demo-skill", source: "skills/demo-skill" }],
+  })
+  const site: SyncSite = {
+    ...genericSite,
+    packs: createPackRegistry([pack]),
+    toolkitDir: dir => join(dir, ".toolkit"),
+    legacyOwners: { skillSourceDirs: () => ["skills"] },
+  }
+  const installs: ((moved: MovedSkills) => void)[] = [moved => moved.link(moved.oldSource), moved => moved.copy()]
+  for (const install of installs) {
+    const moved = movedSkills(t)
+    const { homeDir, configDir, checkoutDir, oldSource, newSource, dest } = moved
+    const binDir = join(homeDir, ".local", "bin")
+    put(join(checkoutDir, ".toolkit", "rules", "core", "01-base.md"), "---\nscope: all\n---\n\nCore rule.\n")
+    put(join(checkoutDir, "scripts", "oc-sync.ts"), "console.log('ok')\n")
+    const init = initMachine({ site, checkoutDir, configDir, homeDir, platform: hostPlatform, arch: process.arch === "x64" ? "x64" : "arm64", surface: "headless", label: "Moved", probes, dryRun: false })
+    assert.equal(init.ok, true, init.compileProblems.join("; "))
+    const apply = (dryRun = false) => applyMachine({ site, checkoutDir, configDir, hostHomeDir: homeDir, binDir, noGit: true, skipModelCheck: true, dryRun, probes, deps: { detectOpencodeVersion: () => "2.7.0" } })
+    const skillsStep = (result: Awaited<ReturnType<typeof apply>>) => {
+      assert.equal(result.ok, true, result.errors.join("; "))
+      return result.steps.find(step => step.name === "skills")?.status
+    }
+    const doctorSkills = async () => (await runDoctor({ site, checkoutDir, configDir, binDir, probes, deps: { runScheduleCommand: () => ({ exitCode: 1, stdout: "", stderr: "" }) } })).checks.find(check => check.id === "skills")
+
+    install(moved)
+    const oldSha = hashDirectory(oldSource)
+    moved.removeOldRoot()
+    const stale = await doctorSkills()
+    assert.equal(stale?.status, "fail")
+    assert.match(stale.detail, /\(stale\)/)
+    assert.equal(skillsStep(await apply(true)), "planned")
+    assert.equal(skillsStep(await apply()), "changed")
+    assert.equal(realpathSync(dest), newSource)
+    assert.equal(skillsStep(await apply()), "ok")
+    assert.equal((await doctorSkills())?.status, "pass")
+
+    // Uninstalling before the first apply after the move removes the old install too.
+    rmSync(dest, { recursive: true })
+    put(join(oldSource, "SKILL.md"), "# Before\n")
+    install(moved)
+    moved.removeOldRoot()
+    const state = readSyncState(configDir)!
+    writeSyncState(configDir, { ...state, managedArtifacts: state.managedArtifacts.map(item => item.kind === "skill" ? { ...item, sha256: oldSha } : item) })
+    const removed = uninstallMachine({ site, configDir, checkoutDir, homeDir, binDir })
+    assert.equal(removed.ok, true, removed.errors.join("; "))
+    assert.equal(lstatSync(dest, { throwIfNoEntry: false }), undefined)
+  }
 })
 
 test("checkNativeHelpers resolves public helper sources and caches from toolkitDir while keeping page-notifier capability rooted at checkoutDir", async t => {

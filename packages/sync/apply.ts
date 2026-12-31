@@ -129,6 +129,7 @@ import {
 } from "./state.ts"
 import {
   patchesOf,
+  resolveLegacySkillSourceDirs,
   resolveToolkitDir,
   type PatchApplyResult,
   type PatchCheckResult,
@@ -2539,6 +2540,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           skills: requiredSkillNames,
           platform: manifest.platform,
           legacyManagedBy: site.legacyOwners?.skillManagedBy,
+          legacySourceDirs: resolveLegacySkillSourceDirs(site.legacyOwners, checkoutDir),
         })
         const hardErrors = checkRes.skills.filter(
           (s) => s.status === "missing-source" || s.status === "conflict" || s.status === "locally-modified",
@@ -2591,6 +2593,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           skills: requiredSkillNames,
           platform: manifest.platform,
           legacyManagedBy: site.legacyOwners?.skillManagedBy,
+          legacySourceDirs: resolveLegacySkillSourceDirs(site.legacyOwners, checkoutDir),
         })
         syncedCount = synced.skills.length
         syncedSkillsDir = synced.skillsDir

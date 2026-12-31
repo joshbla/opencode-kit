@@ -1,5 +1,6 @@
 // What a repository supplies to oc-sync: its settings, packs, presets, accounts, patches and rule layers.
 // Nothing under packages/sync may name a particular site; a site is always passed in.
+import { resolve } from "node:path"
 import type { XdgPaths } from "@opencode-kit/core/runtime"
 import type { CliShimDefinition } from "./cli-shims.ts"
 import {
@@ -100,6 +101,11 @@ export type SiteLegacyOwners = {
   readonly scheduleMarkerPrefixes?: readonly string[]
   /** Exact legacy `managedBy` strings in `.opencode-skill-managed.json`. */
   readonly skillManagedBy?: readonly string[]
+  /**
+   * Previous skill source roots, absolute or relative to `checkoutDir`. Links and unmodified managed
+   * copies made from `<root>/<skill>` may migrate to the current skills source, even once the old root is gone.
+   */
+  readonly skillSourceDirs?: (checkoutDir: string) => readonly string[]
   /** Exact legacy marker file contents for `.opencode-context-gauge-override`. */
   readonly contextGaugeMarkers?: readonly string[]
 }
@@ -175,6 +181,12 @@ export type SyncSite = EngineSite & {
 /** Resolves the public toolkit directory for `site` (defaults to `checkoutDir`). */
 export function resolveToolkitDir(site: Pick<SyncSite, "toolkitDir"> | undefined, checkoutDir: string): string {
   return site?.toolkitDir !== undefined ? site.toolkitDir(checkoutDir) : checkoutDir
+}
+
+/** Absolute previous skill source roots declared by `legacyOwners.skillSourceDirs`. */
+export function resolveLegacySkillSourceDirs(legacyOwners: SiteLegacyOwners | undefined, checkoutDir: string): readonly string[] {
+  if (legacyOwners?.skillSourceDirs === undefined) return []
+  return legacyOwners.skillSourceDirs(checkoutDir).map(dir => resolve(checkoutDir, dir))
 }
 
 /** The site's patches, or a stand-in that fails when a pack requires patches the site does not define. */

@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { resolveXdgPaths } from "@opencode-kit/core/runtime"
 import { resolveSupportedPlatform, type SupportedPlatform } from "./cli-shims.ts"
 
@@ -130,6 +130,8 @@ export interface SkillsSyncOptions {
   readonly createJunction?: (sourceDir: string, destPath: string) => void
   /** Exact legacy `managedBy` strings accepted alongside `SKILL_MANAGED_BY`. */
   readonly legacyManagedBy?: readonly string[]
+  /** Absolute previous source roots whose links and unmodified managed copies may migrate to the current source. They need not exist. */
+  readonly legacySourceDirs?: readonly string[]
 }
 
 function compareCodepoints(a: string, b: string): number {
@@ -262,6 +264,37 @@ function sameResolvedPath(a: string, b: string): boolean {
   }
 }
 
+/** Canonicalizes the longest existing part of a directory path, so a deleted folder can still be compared. */
+function canonicalizeMissingDir(dir: string): string {
+  try {
+    return realpathSync(dir)
+  } catch {
+    const parent = dirname(dir)
+    return parent === dir ? dir : join(canonicalizeMissingDir(parent), basename(dir))
+  }
+}
+
+/** Whether `path` is exactly `<legacySourceDir>/<skillName>` for a configured root. Neither path needs to exist. */
+export function matchesLegacySkillSource(
+  path: string,
+  skillName: string,
+  legacySourceDirs: readonly string[] | undefined,
+  platform: SupportedPlatform,
+): boolean {
+  if (legacySourceDirs === undefined || !isAbsolute(path)) return false
+  // Only the parent is canonicalized: following the last component could match a folder the legacy source merely links to.
+  const key = (value: string): string => {
+    const resolved = resolve(value)
+    const canonical = join(canonicalizeMissingDir(dirname(resolved)), basename(resolved))
+    return platform === "win32" ? canonical.toLowerCase() : canonical
+  }
+  const actual = key(path)
+  return legacySourceDirs.some((root) => {
+    assertAbsolutePath(root, "legacySourceDirs")
+    return key(join(root, skillName)) === actual
+  })
+}
+
 function copyDirectoryRecursive(sourceDir: string, destDir: string): void {
   mkdirSync(destDir, { recursive: true })
   const entries = readdirSync(sourceDir).sort(compareCodepoints)
@@ -315,6 +348,48 @@ function readManagedMarker(destDir: string, legacyManagedBy: readonly string[] =
   }
 }
 
+/** Removes a link itself, never what it points to, or a whole directory. */
+function removeLinkOrDirectory(path: string): void {
+  const st = lstatSync(path, { throwIfNoEntry: false })
+  if (st === undefined) return
+  if (st.isSymbolicLink()) unlinkSync(path)
+  else rmSync(path, { recursive: true, force: true })
+}
+
+function swapIntoPlace(stagedPath: string, destPath: string, backupPath: string): void {
+  renameSync(destPath, backupPath)
+  try {
+    renameSync(stagedPath, destPath)
+  } catch (swapError) {
+    renameSync(backupPath, destPath)
+    throw swapError
+  }
+  removeLinkOrDirectory(backupPath)
+}
+
+/** Replaces an owned link or copy with a new link. If `createLink` throws, the destination is untouched. */
+function replaceWithLink(
+  skillsDir: string,
+  destPath: string,
+  skillName: string,
+  createLink: (path: string) => void,
+): void {
+  const suffix = `${process.pid}.${randomBytes(4).toString("hex")}`
+  const stagedPath = join(skillsDir, `.${skillName}.staged.${suffix}`)
+  try {
+    createLink(stagedPath)
+    if (process.platform !== "win32" && lstatSync(destPath).isSymbolicLink()) {
+      renameSync(stagedPath, destPath)
+    } else {
+      // Windows cannot rename over a junction, and no platform can rename a link over a directory.
+      swapIntoPlace(stagedPath, destPath, join(skillsDir, `.${skillName}.prev.${suffix}`))
+    }
+  } catch (error) {
+    removeLinkOrDirectory(stagedPath)
+    throw error
+  }
+}
+
 function writeManagedCopy(
   skillsDir: string,
   destPath: string,
@@ -341,14 +416,7 @@ function writeManagedCopy(
     })
 
     if (replacingExisting) {
-      renameSync(destPath, backupPath)
-      try {
-        renameSync(stagedPath, destPath)
-      } catch (swapError) {
-        renameSync(backupPath, destPath)
-        throw swapError
-      }
-      rmSync(backupPath, { recursive: true, force: true })
+      swapIntoPlace(stagedPath, destPath, backupPath)
     } else {
       renameSync(stagedPath, destPath)
     }
@@ -402,6 +470,8 @@ function defaultCreateJunction(sourceDir: string, destPath: string): void {
 type DestinationState =
   | { readonly kind: "absent" }
   | { readonly kind: "link-match"; readonly mode: "symlink" | "junction" }
+  | { readonly kind: "legacy-link"; readonly mode: "symlink" | "junction"; readonly previousSource: string }
+  | { readonly kind: "legacy-copy"; readonly mode: "copy"; readonly previousSource: string; readonly liveSha256: string }
   | { readonly kind: "copy-clean"; readonly marker: ManagedSkillMarker; readonly liveSha256: string }
   | { readonly kind: "copy-modified"; readonly marker: ManagedSkillMarker; readonly liveSha256: string }
   | { readonly kind: "conflict"; readonly reason: string }
@@ -412,6 +482,7 @@ function inspectSkillDestination(
   expectedSourceDir: string,
   platform: SupportedPlatform,
   legacyManagedBy?: readonly string[],
+  legacySourceDirs?: readonly string[],
 ): DestinationState {
   const st = lstatSync(destPath, { throwIfNoEntry: false })
   if (st === undefined) {
@@ -429,6 +500,9 @@ function inspectSkillDestination(
     if (sameResolvedPath(resolvedTarget, expectedSourceDir)) {
       return { kind: "link-match", mode: platform === "win32" ? "junction" : "symlink" }
     }
+    if (matchesLegacySkillSource(resolvedTarget, skillName, legacySourceDirs, platform)) {
+      return { kind: "legacy-link", mode: platform === "win32" ? "junction" : "symlink", previousSource: resolvedTarget }
+    }
     return {
       kind: "conflict",
       reason: `${destPath} links to ${resolvedTarget} instead of ${expectedSourceDir}.`,
@@ -443,7 +517,11 @@ function inspectSkillDestination(
   if (marker === undefined) {
     return { kind: "conflict", reason: `${destPath} is an unmanaged directory (missing valid ${MANAGED_SKILL_MARKER}).` }
   }
-  if (marker.skill !== skillName || !sameResolvedPath(marker.sourceDir, expectedSourceDir)) {
+  const fromCurrentSource = sameResolvedPath(marker.sourceDir, expectedSourceDir)
+  if (
+    marker.skill !== skillName ||
+    (!fromCurrentSource && !matchesLegacySkillSource(marker.sourceDir, skillName, legacySourceDirs, platform))
+  ) {
     return {
       kind: "conflict",
       reason: `${destPath} is managed for skill ${marker.skill} (${marker.sourceDir}), not ${skillName} (${expectedSourceDir}).`,
@@ -458,6 +536,16 @@ function inspectSkillDestination(
       kind: "conflict",
       reason: `Failed to verify copied skill at ${destPath}: ${error instanceof Error ? error.message : String(error)}`,
     }
+  }
+
+  if (!fromCurrentSource) {
+    if (liveSha256 !== marker.contentSha256) {
+      return {
+        kind: "conflict",
+        reason: `${destPath} was copied from previous source ${marker.sourceDir} and has local modifications; refusing to migrate or remove it.`,
+      }
+    }
+    return { kind: "legacy-copy", mode: "copy", previousSource: marker.sourceDir, liveSha256 }
   }
 
   if (liveSha256 !== marker.contentSha256) {
@@ -501,7 +589,7 @@ export function syncSkills(options: SkillsSyncOptions): SkillsSyncResult {
     }
 
     const sourceSha256 = hashDirectory(sourceDir)
-    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy)
+    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy, options.legacySourceDirs)
 
     if (state.kind === "conflict") {
       ok = false
@@ -540,6 +628,31 @@ export function syncSkills(options: SkillsSyncOptions): SkillsSyncResult {
         destPath,
         sourceSha256,
         detail: `Skill ${name} is up to date (${state.mode}).`,
+      })
+      continue
+    }
+
+    if (state.kind === "legacy-link" || state.kind === "legacy-copy") {
+      let mode: SkillSyncMode = platform === "win32" ? "junction" : "symlink"
+      try {
+        replaceWithLink(skillsDir, destPath, name, (path) => {
+          if (platform === "win32") createJunction(sourceDir, path)
+          else symlinkSync(sourceDir, path, "dir")
+        })
+      } catch (error) {
+        const code = errorCode(error)
+        if (platform !== "win32" || code === undefined || !JUNCTION_FALLBACK_CODES.has(code)) throw error
+        writeManagedCopy(skillsDir, destPath, name, sourceDir, sourceSha256, true)
+        mode = "copy"
+      }
+      entries.push({
+        name,
+        status: "updated",
+        mode,
+        sourceDir,
+        destPath,
+        sourceSha256,
+        detail: `Migrated skill ${name} from ${state.previousSource} to ${sourceDir} (${mode}).`,
       })
       continue
     }
@@ -671,7 +784,7 @@ export function checkSkills(options: Omit<SkillsSyncOptions, "createJunction">):
     }
 
     const sourceSha256 = hashDirectory(sourceDir)
-    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy)
+    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy, options.legacySourceDirs)
 
     if (state.kind === "absent") {
       ok = false
@@ -732,6 +845,21 @@ export function checkSkills(options: Omit<SkillsSyncOptions, "createJunction">):
       continue
     }
 
+    if (state.kind === "legacy-link" || state.kind === "legacy-copy") {
+      ok = false
+      entries.push({
+        name,
+        status: "stale",
+        mode: state.mode,
+        sourceDir,
+        destPath,
+        sourceSha256,
+        destSha256: state.kind === "legacy-copy" ? state.liveSha256 : null,
+        detail: `Skill ${name} at ${destPath} still uses previous source ${state.previousSource} instead of ${sourceDir}.`,
+      })
+      continue
+    }
+
     // copy-clean
     if (state.liveSha256 === sourceSha256) {
       entries.push({
@@ -785,7 +913,7 @@ export function uninstallSkills(options: Omit<SkillsSyncOptions, "createJunction
   for (const name of skillNames) {
     const sourceDir = join(skillsSourceRoot, name)
     const destPath = join(skillsDir, name)
-    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy)
+    const state = inspectSkillDestination(destPath, name, sourceDir, platform, options.legacyManagedBy, options.legacySourceDirs)
 
     if (state.kind === "absent") {
       entries.push({
@@ -822,7 +950,7 @@ export function uninstallSkills(options: Omit<SkillsSyncOptions, "createJunction
       continue
     }
 
-    if (state.kind === "link-match") {
+    if (state.kind === "link-match" || state.kind === "legacy-link") {
       unlinkSync(destPath)
       entries.push({
         name,
@@ -834,7 +962,7 @@ export function uninstallSkills(options: Omit<SkillsSyncOptions, "createJunction
       continue
     }
 
-    // copy-clean
+    // copy-clean or legacy-copy
     rmSync(destPath, { recursive: true, force: false })
     entries.push({
       name,
@@ -963,6 +1091,7 @@ export function runSkillsSyncCli(
     readonly platform?: NodeJS.Platform
     readonly homeDir?: string
     readonly legacyManagedBy?: readonly string[]
+    readonly legacySourceDirs?: readonly string[]
   } = {},
 ): number {
   const hostEnv = options.env ?? process.env
@@ -992,6 +1121,7 @@ export function runSkillsSyncCli(
     skills: parsed.skills,
     platform: parsed.platform,
     legacyManagedBy: options.legacyManagedBy,
+    legacySourceDirs: options.legacySourceDirs,
   }
 
   const result = parsed.action === "sync"

@@ -16,7 +16,7 @@ This package holds no accounts, packs, presets or patches of its own. A reposito
 | `patches` | Check and apply for local dependency patches | A pack that requires patches fails the apply |
 | `stockLauncher` | Recognition of an earlier launcher without an ownership marker | Such a file is a conflict |
 | `pluginPaths` | Additional site-private plugin ID -> relative package path entries beyond public core plugins | Only public core plugins are recognized |
-| `legacyOwners` | Exact legacy ownership markers for shims, schedules, copied skills, and Desktop overrides written by an earlier installer for the same site | Only current `oc-sync` / `opencode-kit` markers are accepted |
+| `legacyOwners` | Exact legacy ownership markers for shims, schedules, copied skills, and Desktop overrides written by an earlier installer for the same site, and previous skill source roots | Only current `oc-sync` / `opencode-kit` markers and the current skills source are accepted |
 | `migrate` | Clean-up of retired `machine.json` settings | Only the schema is checked |
 | `parity` | Known replacements for `parity` and `init --from-existing` | They are reported as discrepancies |
 | `legacyImport` | Translation of an existing configuration | `init --from-existing` is refused |
@@ -27,6 +27,8 @@ Every provider is denied first, whatever the site supplies. Packs then allow pro
 `@opencode-kit/sync/engine` has the compiler and the types for writing packs: `definePack`, `createPackRegistry`, `compileMachineConfig`, `validateMachineManifest` and `parseJsonc`. It writes nothing and starts no program.
 
 Shims, copied skills, Desktop overrides, and scheduled checks carry exact ownership markers (`oc-sync-managed-shim: `, `oc-sync-managed-schedule: `, `managedBy: "oc-sync"`, and `opencode-kit:context-gauge-override\n`). Foreign or arbitrary markers are refused fail-closed. Sites migrating from an earlier installer name may opt into exact legacy markers via `site.legacyOwners`; recognized legacy shims and Desktop overrides are rewritten with the current markers on the next `apply`.
+
+A site that moves its skills declares the previous roots in `legacyOwners.skillSourceDirs`, for example `() => ["skills"]` (relative to the checkout). `apply` then moves links and unmodified managed copies made from `<root>/<skill>` to the current source, even after the old root is deleted. Until then, `doctor` reports them as `stale`. Locally edited copies and links to anywhere else remain conflicts.
 
 ## Standalone npm / installed-package contract
 
