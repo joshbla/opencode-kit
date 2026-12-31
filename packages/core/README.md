@@ -27,6 +27,10 @@ import { formatDuration } from "@opencode-kit/core/runtime"
 
 `package.json` lists some further paths. They are internal to this repository and may change without notice.
 
+## Codex subscription models
+
+`buildCodexProvider` offers Astra by default. Pass `models: [CODEX_ASTRA, CODEX_LUNA]` to offer both or `[CODEX_LUNA]` for Luna alone. The list accepts `CodexModelID` values. Luna (`gpt-6-luna`) uses the account's Codex integration, cache policy and default reasoning effort, with no speed variants. Its 272,000-token working window gives a heads-up at 181,200 and compaction at 231,200. The separate OpenRouter ID is invalid on Codex.
+
 ## Conventions
 
 - **Peers are optional.** With nothing registered, a `./capabilities` lookup returns nothing or a neutral result. The exception is `sendUserPage`, which rejects because a page that was not sent must not look sent.

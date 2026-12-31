@@ -7,6 +7,7 @@ import {
   CLAUDE_OPUS,
   CLAUDE_OPUS_55,
   CODEX_ASTRA,
+  CODEX_LUNA,
   CODEX_KEEP_SCHEDULE,
   DEEPSEEK_FLASH,
   GEMINI_CACHE_POLICY,
@@ -58,6 +59,7 @@ test("every modeled catalog entry has a known compaction point", () => {
     [CLAUDE_OPUS_55, claude],
     [OPENROUTER_OPUS_55, claude],
     [CODEX_ASTRA, gpt],
+    [CODEX_LUNA, gpt],
     [OPENROUTER_LUNA, gpt],
     [DEEPSEEK_FLASH, claude],
     [KIMI_PRO, claude],
@@ -193,6 +195,25 @@ test("buildCodexProvider builds GPT-6.3 Astra with standard variants", () => {
   assert.deepEqual(ids(provider.models), [CODEX_ASTRA])
   assert.equal(provider.models[0].name, "GPT-6.3 Astra (Custom)")
   assert.deepEqual(ids(provider.models[0].variants), ["low", "medium", "high", "xhigh", "max", "high-fast", "high-ultrafast"])
+})
+
+test("Codex Luna opts into subscription defaults without Astra speed or effort overrides", () => {
+  const spec = { id: "custom", name: "Codex", label: "Custom", integrationID: "custom" }
+  const provider = buildCodexProvider({ ...spec, models: [CODEX_ASTRA, CODEX_LUNA] })
+  assert.deepEqual(ids(provider.models), [CODEX_ASTRA, "gpt-6-luna"])
+  assert.equal(provider.info.settings?.baseURL, "https://chatgpt.com/backend-api/codex")
+  assert.equal(provider.info.integrationID, spec.integrationID)
+  const [astra, luna] = provider.models
+  assert.equal(luna.name, "GPT-6 Luna (Custom)")
+  assert.deepEqual(luna.variants, [])
+  assert.deepEqual(luna.settings, { store: false, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] })
+  assert.deepEqual(luna.cost, astra.cost)
+  assert.deepEqual(cachePolicy({ providerID: "openai", id: CODEX_LUNA }), cachePolicy({ providerID: "openai", id: CODEX_ASTRA }))
+  assert.equal(cachePolicy({ providerID: "openai-api", id: CODEX_LUNA }), unlisted)
+  assert.throws(() => buildCodexProvider({ ...spec, models: [OPENROUTER_LUNA] }), /Unsupported Codex model/)
+  const metered = { id: "custom", name: "Custom", apiKey: "dummy", models: [CODEX_LUNA] }
+  assert.throws(() => buildOpenRouterProvider(metered), /requires a Codex subscription/)
+  assert.throws(() => buildApiKeyProvider({ ...metered, package: "@opencode/ai/providers/openai" }), /requires a Codex subscription/)
 })
 
 test("buildClaudeProvider builds configured Claude models with effort variants", () => {

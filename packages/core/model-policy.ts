@@ -6,6 +6,8 @@ export const CLAUDE_OPUS = "claude-opus-5-6"
 export const CLAUDE_OPUS_55 = "claude-opus-5-5"
 export const OPENROUTER_OPUS_55 = "anthropic/claude-opus-5.5"
 export const CODEX_ASTRA = "gpt-6.3-astra"
+export const CODEX_LUNA = "gpt-6-luna"
+export type CodexModelID = typeof CODEX_ASTRA | typeof CODEX_LUNA
 export const OPENROUTER_LUNA = "openai/gpt-6-luna"
 export const DEEPSEEK_FLASH = "deepseek/deepseek-v4.1-flash-1214"
 export const KIMI_PRO = "moonshotai/kimi-k3.1-pro"
@@ -101,6 +103,9 @@ export const MODEL_POLICIES: ReadonlyMap<string, ModelPolicy> = new Map<string, 
   [CODEX_ASTRA, { compaction: gptWindow, cache: astraCache, catalog: {
     title: "GPT-6.3 Astra", input: ["text", "image", "pdf", "audio"], limit: { context: 1_050_000, output: 128_000 },
     settings: { store: false, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } } }],
+  [CODEX_LUNA, { compaction: gptWindow, catalog: {
+    title: "GPT-6 Luna", input: ["text", "image", "pdf"], limit: { context: 1_050_000, output: 128_000 },
+    settings: { store: false, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] }, efforts: [] } }],
   [OPENROUTER_OPUS_55, { compaction: claudeWindow, cache: shortCache, catalog: {
     title: "Claude Opus 5.5", input: ["text", "image", "pdf"], limit: { context: 1_000_000, output: 128_000 },
     price: { input: 4, output: 20, read: 0.2, write: 5 }, settings: throughput } }],
@@ -433,6 +438,7 @@ function buildCatalogModels(providerID: Provider.ID, family: Family): Model.Info
     const { catalog } = modelPolicy(slug)
     if (catalog === undefined) throw new Error(`${slug} has no catalog entry`)
     const efforts = catalog.efforts === undefined ? family.efforts : catalog.efforts
+    const tiers = efforts.includes("high") ? family.tiers : []
     return {
       ...Model.Info.default(providerID, Model.ID.make(slug)),
       name: family.modelName(catalog.title),
@@ -445,7 +451,7 @@ function buildCatalogModels(providerID: Provider.ID, family: Family): Model.Info
       // variant creation. Declare the verified native protocol overlays explicitly.
       variants: [
         ...efforts.map(effort => ({ id: Model.VariantID.make(effort), settings: family.effortSettings(effort) })),
-        ...family.tiers.map(([tier, serviceTier]) => ({ id: Model.VariantID.make(tier), settings: { ...family.effortSettings("high"), serviceTier } })),
+        ...tiers.map(([tier, serviceTier]) => ({ id: Model.VariantID.make(tier), settings: { ...family.effortSettings("high"), serviceTier } })),
       ],
     }
   })
@@ -460,6 +466,7 @@ function buildFamilyProvider(providerName: string, family: Family): ProviderDefi
 }
 
 export function buildOpenRouterProvider(spec: OpenRouterProviderSpec): ProviderDefinition {
+  if (spec.models.includes(CODEX_LUNA)) throw new Error(`${CODEX_LUNA} requires a Codex subscription provider`)
   const id = requireNonEmpty(spec.id, "OpenRouter provider id")
   const name = requireNonEmpty(spec.name, `OpenRouter provider ${id} name`)
   if (typeof spec.apiKey !== "string" || spec.apiKey.trim() === "") throw new Error(`Missing ${id} key.`)
@@ -502,6 +509,10 @@ export function buildCodexProvider(spec: CodexProviderSpec): ProviderDefinition 
   const name = requireNonEmpty(spec.name, `Codex provider ${id} name`)
   const label = requireNonEmpty(spec.label, `Codex provider ${id} label`)
   const integrationID = requireNonEmpty(spec.integrationID, `Codex provider ${id} integrationID`)
+  const models = spec.models === undefined ? DEFAULT_CODEX_MODELS : spec.models
+  for (const model of models) {
+    if (model !== CODEX_ASTRA && model !== CODEX_LUNA) throw new Error(`Unsupported Codex model: ${model}`)
+  }
   return buildFamilyProvider(id, {
     info: {
       name,
@@ -509,7 +520,7 @@ export function buildCodexProvider(spec: CodexProviderSpec): ProviderDefinition 
       integrationID: Integration.ID.make(integrationID),
       settings: { baseURL: "https://chatgpt.com/backend-api/codex", apiKey: "opencode-oauth-dummy-key", transport: "http", store: false, headerTimeout: 300000 },
     },
-    models: spec.models === undefined ? DEFAULT_CODEX_MODELS : spec.models,
+    models,
     modelName: title => `${title} (${label})`,
     efforts: ["low", "medium", "high", "xhigh", "max"],
     effortSettings: effort => ({ reasoningEffort: effort, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] }),
@@ -537,6 +548,7 @@ export function buildApiKeyProvider(spec: ApiKeyProviderSpec): ProviderDefinitio
   const providerID = Provider.ID.make(idText)
   const fallbackEffort = defaultApiKeyEffortSettings(pkg)
   const models = spec.models.map((entry): Model.Info => {
+    if (entry === CODEX_LUNA) throw new Error(`${CODEX_LUNA} requires a Codex subscription provider`)
     if (typeof entry === "string") {
       const { catalog } = modelPolicy(entry)
       if (catalog === undefined) throw new Error(`${entry} has no catalog entry`)
