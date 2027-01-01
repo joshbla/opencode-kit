@@ -10,6 +10,7 @@ import { isInsideNodeModules, resolveXdgPaths } from "@opencode-kit/core/runtime
 import {
   CompileError,
   compileMachineConfig,
+  machinePaths,
   parseJsonc,
   type Surface,
 } from "./engine/index.ts"
@@ -17,6 +18,10 @@ import { applyMachine, type ApplyResult } from "./apply.ts"
 import { runCheck, type CheckResult } from "./check.ts"
 import { runDoctor, type DoctorResult } from "./doctor.ts"
 import { deployFleet, type FleetDeployResult } from "./fleet.ts"
+import {
+  runHandoffWorker,
+  syncHandoffPath,
+} from "./handoff.ts"
 import { initMachine, type InitOptions, type InitResult } from "./init.ts"
 import {
   EXIT_ERROR,
@@ -157,6 +162,22 @@ export type ParsedOcSyncCommand =
       readonly json: boolean
     }
   | {
+      readonly kind: "apply-handoff"
+      readonly checkoutDir: string
+      readonly configDir: string
+      readonly homeDir: string
+      readonly binDir?: string
+      readonly skipModelCheck: boolean
+      readonly triggerSessionId: string
+      readonly token: string
+      readonly logPath?: string
+      readonly startedAt?: string
+      readonly deadlineAt?: string
+      readonly pollIntervalMs?: number
+      readonly timeoutMs?: number
+      readonly json: boolean
+    }
+  | {
       readonly kind: "parity"
       readonly against: string
       readonly normalizeCheckoutPaths: boolean
@@ -228,6 +249,13 @@ export function parseOcSyncArgs(
   let noApply = false
   let against: string | undefined
   let normalizeCheckoutPaths = true
+  let triggerSessionId: string | undefined
+  let token: string | undefined
+  let logPath: string | undefined
+  let startedAt: string | undefined
+  let deadlineAt: string | undefined
+  let pollIntervalMs: number | undefined
+  let timeoutMs: number | undefined
 
   for (let i = 1; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -325,6 +353,40 @@ export function parseOcSyncArgs(
       const taken = takeValue(argv, i, arg)
       against = resolve(taken.value)
       i = taken.nextIndex
+    } else if (arg === "--trigger-session") {
+      const taken = takeValue(argv, i, arg)
+      triggerSessionId = taken.value
+      i = taken.nextIndex
+    } else if (arg === "--token") {
+      const taken = takeValue(argv, i, arg)
+      token = taken.value
+      i = taken.nextIndex
+    } else if (arg === "--log-path") {
+      const taken = takeValue(argv, i, arg)
+      logPath = resolve(taken.value)
+      i = taken.nextIndex
+    } else if (arg === "--started-at") {
+      const taken = takeValue(argv, i, arg)
+      startedAt = taken.value
+      i = taken.nextIndex
+    } else if (arg === "--deadline-at") {
+      const taken = takeValue(argv, i, arg)
+      deadlineAt = taken.value
+      i = taken.nextIndex
+    } else if (arg === "--poll-interval-ms") {
+      const taken = takeValue(argv, i, arg)
+      if (!/^[1-9]\d*$/.test(taken.value)) {
+        throw new Error(`--poll-interval-ms must be a positive integer, got ${JSON.stringify(taken.value)}.`)
+      }
+      pollIntervalMs = Number(taken.value)
+      i = taken.nextIndex
+    } else if (arg === "--timeout-ms") {
+      const taken = takeValue(argv, i, arg)
+      if (!/^\d+$/.test(taken.value)) {
+        throw new Error(`--timeout-ms must be a non-negative integer, got ${JSON.stringify(taken.value)}.`)
+      }
+      timeoutMs = Number(taken.value)
+      i = taken.nextIndex
     } else if (
       subcommand === "schedule" &&
       scheduleAction === undefined &&
@@ -403,6 +465,57 @@ export function parseOcSyncArgs(
   if (subcommand === "uninstall") {
     return { kind: "uninstall", dryRun, checkoutDir, configDir, homeDir, binDir, json }
   }
+  if (subcommand === "apply-handoff") {
+    if (dryRun) {
+      throw new Error("`oc-sync apply-handoff` does not support `--dry-run`.")
+    }
+    const unsupportedHandoffFlags: string[] = []
+    if (hotOnly) unsupportedHandoffFlags.push("--hot-only")
+    if (restart) unsupportedHandoffFlags.push("--restart")
+    if (nonInteractive) unsupportedHandoffFlags.push("--non-interactive")
+    if (noGit) unsupportedHandoffFlags.push("--no-git")
+    if (notify) unsupportedHandoffFlags.push("--notify")
+    if (smoke) unsupportedHandoffFlags.push("--smoke")
+    if (fleet) unsupportedHandoffFlags.push("--fleet")
+    if (noApply) unsupportedHandoffFlags.push("--no-apply")
+    if (!normalizeCheckoutPaths) unsupportedHandoffFlags.push("--no-normalize-paths")
+    if (fromExisting) unsupportedHandoffFlags.push("--from-existing")
+    if (preset !== undefined) unsupportedHandoffFlags.push("--preset")
+    if (label !== undefined) unsupportedHandoffFlags.push("--label")
+    if (surface !== undefined) unsupportedHandoffFlags.push("--surface")
+    if (to !== undefined) unsupportedHandoffFlags.push("--to")
+    if (fleetFile !== undefined) unsupportedHandoffFlags.push("--fleet-file")
+    if (concurrency !== undefined) unsupportedHandoffFlags.push("--concurrency")
+    if (intervalMinutes !== undefined) unsupportedHandoffFlags.push("--interval")
+    if (against !== undefined) unsupportedHandoffFlags.push("--against")
+    if (unsupportedHandoffFlags.length > 0) {
+      throw new Error(
+        `\`oc-sync apply-handoff\` does not support ${unsupportedHandoffFlags.map((flag) => `\`${flag}\``).join(", ")}.`,
+      )
+    }
+    if (triggerSessionId === undefined || triggerSessionId.trim().length === 0) {
+      throw new Error("`oc-sync apply-handoff` requires `--trigger-session <id>`.")
+    }
+    if (token === undefined || token.trim().length === 0) {
+      throw new Error("`oc-sync apply-handoff` requires `--token <token>`.")
+    }
+    return {
+      kind: "apply-handoff",
+      checkoutDir,
+      configDir,
+      homeDir,
+      binDir,
+      skipModelCheck,
+      triggerSessionId,
+      token,
+      logPath,
+      startedAt,
+      deadlineAt,
+      pollIntervalMs,
+      timeoutMs,
+      json,
+    }
+  }
   if (subcommand === "parity") {
     if (against === undefined) {
       throw new Error("`oc-sync parity` requires `--against <path>`.")
@@ -415,11 +528,22 @@ export function parseOcSyncArgs(
 
 function formatApplyText(result: ApplyResult): string {
   const lines: string[] = []
+  const statusLabel = result.ok
+    ? result.handoffScheduled
+      ? "ok (handoff scheduled)"
+      : "ok"
+    : result.exitCode === EXIT_MIGRATION_REQUIRED
+      ? "MIGRATION_REQUIRED"
+      : "failed"
   lines.push(
-    `oc-sync apply${result.dryRun ? " (dry-run)" : ""}: ${result.ok ? "ok" : result.exitCode === EXIT_MIGRATION_REQUIRED ? "MIGRATION_REQUIRED" : "failed"} (activation=${result.activation})`,
+    `oc-sync apply${result.dryRun ? " (dry-run)" : ""}: ${statusLabel} (activation=${result.activation})`,
   )
   for (const step of result.steps) {
     lines.push(`  [${step.status}] ${step.name}: ${step.detail}`)
+  }
+  if (result.handoffScheduled && result.handoff !== undefined) {
+    lines.push(`Detached handoff (pid ${result.handoff.pid}, status=${result.handoff.status}):`)
+    lines.push(`  Log: ${result.handoff.logPath}`)
   }
   if (result.backups.length > 0) {
     lines.push("Pre-cutover backups:")
@@ -431,6 +555,12 @@ function formatApplyText(result: ApplyResult): string {
   if (result.pendingRestart !== null) {
     lines.push(`Pending restart (${result.pendingRestart.level}): ${result.pendingRestart.reason}`)
     lines.push(`  Command: ${result.pendingRestart.command}`)
+    if (
+      result.pendingRestart.level === "service+desktop" &&
+      !result.pendingRestart.command.toLowerCase().includes("desktop")
+    ) {
+      lines.push("  Desktop: quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)")
+    }
   }
   if (result.newOptionalPacks.length > 0) {
     lines.push(`New optional packs available: ${result.newOptionalPacks.join(", ")}`)
@@ -604,6 +734,7 @@ export async function runOcSyncCli(
     readonly env?: NodeJS.ProcessEnv
     readonly bootstrapNpmInstalled?: boolean
     readonly bootstrapLockfileHash?: string | null
+    readonly workerEntrypoint?: string
     /** What this repository configures. Without it, only the engine's own features work. */
     readonly site?: SyncSite
   },
@@ -638,9 +769,55 @@ export async function runOcSyncCli(
       env: defaults?.env,
       bootstrapNpmInstalled: defaults?.bootstrapNpmInstalled,
       bootstrapLockfileHash: defaults?.bootstrapLockfileHash,
+      workerEntrypoint: defaults?.workerEntrypoint,
     })
     io.stdout(command.json ? `${JSON.stringify(result, null, 2)}\n` : formatApplyText(result))
     return result.exitCode
+  }
+
+  if (command.kind === "apply-handoff") {
+    const effectiveEnv = defaults?.env ?? process.env
+    let stateDir = resolveXdgPaths(effectiveEnv, process.platform, command.homeDir).state
+    const manifestFile = machineManifestPath(command.configDir)
+    if (lstatSync(manifestFile, { throwIfNoEntry: false }) !== undefined) {
+      try {
+        const parsed = parseJsonc(readSafeTextFile(manifestFile, command.configDir))
+        const migration = migrateMachineManifest(parsed, { site })
+        if (migration.status !== "migration-required") {
+          stateDir = machinePaths(migration.manifest).state
+        }
+      } catch {
+        // Fall back to default XDG stateDir; applyMachine will validate machine.json and record any failure.
+      }
+    }
+    const outcome = await runHandoffWorker({
+      checkoutDir: command.checkoutDir,
+      configDir: command.configDir,
+      stateDir,
+      hostHomeDir: command.homeDir,
+      binDir: command.binDir,
+      skipModelCheck: command.skipModelCheck,
+      triggerSessionId: command.triggerSessionId,
+      token: command.token,
+      requireReservation: true,
+      ...(command.logPath !== undefined ? { logPath: command.logPath } : {}),
+      startedAt: command.startedAt,
+      deadlineAt: command.deadlineAt,
+      pollIntervalMs: command.pollIntervalMs,
+      timeoutMs: command.timeoutMs,
+      env: effectiveEnv,
+      log: (line) => (command.json ? io.stderr(`${line}\n`) : io.stdout(`${line}\n`)),
+      runApply: (applyOpts) =>
+        applyMachine({
+          site,
+          ...applyOpts,
+          workerEntrypoint: defaults?.workerEntrypoint,
+        }),
+    })
+    if (command.json) {
+      io.stdout(`${JSON.stringify({ statePath: syncHandoffPath(command.configDir), handoff: outcome }, null, 2)}\n`)
+    }
+    return outcome.status === "applied" ? EXIT_OK : EXIT_ERROR
   }
 
   if (command.kind === "check") {
@@ -869,6 +1046,7 @@ export async function runOcSyncCli(
         env: defaults?.env,
         bootstrapNpmInstalled: defaults?.bootstrapNpmInstalled,
         bootstrapLockfileHash: defaults?.bootstrapLockfileHash,
+        workerEntrypoint: defaults?.workerEntrypoint,
       })
     }
     const exitCode: 0 | 1 | 2 = initResult.migrationRequired === true

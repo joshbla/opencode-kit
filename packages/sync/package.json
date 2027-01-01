@@ -23,6 +23,7 @@
     "./doctor": "./doctor.ts",
     "./init": "./init.ts",
     "./fleet": "./fleet.ts",
+    "./handoff": "./handoff.ts",
     "./migrations": "./migrations.ts",
     "./parity": "./parity.ts",
     "./probes": "./probes.ts",

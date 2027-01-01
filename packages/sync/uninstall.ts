@@ -28,6 +28,13 @@ import {
 } from "./cli-shims.ts"
 import { EXIT_ERROR, EXIT_OK } from "./migrations.ts"
 import {
+  removeSyncHandoff,
+  syncHandoffPath,
+  withHandoffLock,
+  type HandoffLockHandle,
+} from "./handoff.ts"
+import { redactDiagnosticText } from "./probes.ts"
+import {
   removeManagedScheduledChecks,
   type ScheduleDependencies,
 } from "./schedule.ts"
@@ -73,6 +80,7 @@ export type UninstallDependencies = {
   ) => Omit<ReturnType<typeof diffOverride>, "legacyMarker"> & { readonly legacyMarker?: boolean }
   readonly runScheduleCommand?: ScheduleDependencies["runCommand"]
   readonly getUid?: ScheduleDependencies["getUid"]
+  readonly isPidAlive?: (pid: number) => boolean
 }
 
 export type RemoveArtifactContext = {
@@ -107,7 +115,7 @@ export type UninstallOptions = {
 }
 
 export type UninstallAction = {
-  readonly kind: ManagedArtifactKind | "sync-state"
+  readonly kind: ManagedArtifactKind | "sync-state" | "sync-handoff"
   readonly path: string
   readonly status: "removed" | "planned" | "skipped" | "refused"
   readonly detail: string
@@ -1041,156 +1049,238 @@ export function uninstallMachine(options: UninstallOptions): UninstallResult {
   const dryRun = options.dryRun === true
   const configDir = resolve(options.configDir)
   const statePath = syncStatePath(configDir)
+  const handoffFile = syncHandoffPath(configDir)
   const actions: UninstallAction[] = []
   const errors: string[] = []
 
-  const state = readSyncState(configDir)
-  if (state === null || state === undefined) {
-    return {
-      ok: true,
-      exitCode: EXIT_OK,
-      dryRun,
-      actions: [
-        {
-          kind: "sync-state",
-          path: statePath,
-          status: "skipped",
-          detail: `No sync-state.json found at ${statePath}; nothing managed to uninstall.`,
-        },
-      ],
-      errors: [],
+  const runUninstall = (handoffLock?: HandoffLockHandle): UninstallResult => {
+    const handoffOpts = {
+      ...(options.deps?.isPidAlive !== undefined ? { isPidAlive: options.deps.isPidAlive } : {}),
+      ...(handoffLock !== undefined ? { lock: handoffLock } : {}),
     }
-  }
 
-  const manifestMeta = inferManifestMeta(configDir)
-  const checkoutDir = options.checkoutDir !== undefined ? resolve(options.checkoutDir) : manifestMeta.checkoutDir
-  const toolkitDir =
-    options.toolkitDir !== undefined
-      ? resolve(options.toolkitDir)
-      : checkoutDir !== undefined
-        ? resolve(resolveToolkitDir(options.site, checkoutDir))
-        : undefined
-  const inferredHomeDir = options.homeDir !== undefined ? resolve(options.homeDir) : (manifestMeta.homeDir ?? homedir())
-  const inferredPlatform: SupportedPlatform = manifestMeta.platform ?? resolveSupportedPlatform()
+    const hasHandoffFile = lstatSync(handoffFile, { throwIfNoEntry: false }) !== undefined
 
-  const canonicalBinDir =
-    options.binDir !== undefined ? resolve(options.binDir) : resolve(defaultBinDir(inferredHomeDir))
-  const canonicalDesktopOverrideTarget = resolve(
-    options.desktopOverrideTarget ?? defaultOverrideTarget(inferredPlatform, options.env ?? process.env, inferredHomeDir),
-  )
-
-  const effectiveLegacyOwners = options.legacyOwners ?? options.site?.legacyOwners
-  const effectiveExtraShims = options.extraShims ?? options.site?.extraShims
-  const context: RemoveArtifactContext = {
-    configDir,
-    ...(checkoutDir !== undefined ? { checkoutDir } : {}),
-    ...(toolkitDir !== undefined && toolkitDir !== checkoutDir ? { toolkitDir } : {}),
-    ...(options.site?.pluginPaths !== undefined ? { pluginPaths: options.site.pluginPaths } : {}),
-    ...(effectiveExtraShims !== undefined ? { extraShims: effectiveExtraShims } : {}),
-    homeDir: inferredHomeDir,
-    binDir: canonicalBinDir,
-    desktopOverrideTarget: canonicalDesktopOverrideTarget,
-    platform: inferredPlatform,
-    dryRun,
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(effectiveLegacyOwners !== undefined ? { legacyOwners: effectiveLegacyOwners } : {}),
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-  }
-
-  const reversed = [...state.managedArtifacts].reverse()
-  const scheduledArtifacts = reversed.filter((artifact) => artifact.kind === "scheduled-check")
-  const scheduleDeps: ScheduleDependencies = {
-    ...(options.deps?.runScheduleCommand !== undefined ? { runCommand: options.deps.runScheduleCommand } : {}),
-    ...(options.deps?.getUid !== undefined ? { getUid: options.deps.getUid } : {}),
-  }
-  let handledScheduledGroup = false
-
-  for (const artifact of reversed) {
-    if (artifact.kind === "scheduled-check") {
-      if (handledScheduledGroup) continue
-      handledScheduledGroup = true
-      const outcome = removeManagedScheduledChecks({
-        configDir,
-        homeDir: inferredHomeDir,
-        platform: inferredPlatform,
-        dryRun,
-        env: options.env,
-        deps: scheduleDeps,
-        trackedArtifacts: scheduledArtifacts,
-        updateSyncState: false,
-        isProtectedPath: (targetPath) => isProtectedUserPath(targetPath, configDir),
-        legacyMarkerPrefixes: effectiveLegacyOwners?.scheduleMarkerPrefixes,
+    // Preflight sync-handoff.json BEFORE removing any managed artifact so an active live
+    // worker or invalid/symlinked sync-handoff.json fails cleanly with zero mutations.
+    if (hasHandoffFile) {
+      const handoffPreflight = removeSyncHandoff(configDir, {
+        ...handoffOpts,
+        dryRun: true,
       })
-      for (const item of outcome.items) {
-        actions.push({
-          kind: item.kind,
-          path: item.path,
-          status: item.status,
-          detail: item.detail,
-        })
-      }
-      if (!outcome.ok) {
-        if (outcome.errors.length > 0) {
-          errors.push(...outcome.errors)
-        } else {
-          for (const item of outcome.items) {
-            if (item.status === "refused") errors.push(item.detail)
-          }
+      if (handoffPreflight.status === "refused") {
+        actions.push(handoffPreflight)
+        errors.push(handoffPreflight.detail)
+        return {
+          ok: false,
+          exitCode: EXIT_ERROR,
+          dryRun,
+          actions,
+          errors,
         }
       }
-      continue
     }
-    const action = removeManagedArtifact(artifact, context)
-    actions.push(action)
-    if (action.status === "refused") {
-      errors.push(action.detail)
-    }
-  }
 
-  if (errors.length === 0) {
-    if (dryRun) {
+    const state = readSyncState(configDir)
+
+    if (state === null || state === undefined) {
+      if (hasHandoffFile) {
+        const handoffAction = removeSyncHandoff(configDir, {
+          ...handoffOpts,
+          dryRun,
+        })
+        actions.push(handoffAction)
+        if (handoffAction.status === "refused") {
+          errors.push(handoffAction.detail)
+        }
+      }
       actions.push({
         kind: "sync-state",
         path: statePath,
-        status: "planned",
-        detail: `Would remove ${statePath}.`,
+        status: "skipped",
+        detail: `No sync-state.json found at ${statePath}; nothing managed to uninstall.`,
       })
-    } else if (existsSync(statePath)) {
-      try {
-        unlinkSync(statePath)
+      return {
+        ok: errors.length === 0,
+        exitCode: errors.length === 0 ? EXIT_OK : EXIT_ERROR,
+        dryRun,
+        actions,
+        errors,
+      }
+    }
+
+    const manifestMeta = inferManifestMeta(configDir)
+    const checkoutDir = options.checkoutDir !== undefined ? resolve(options.checkoutDir) : manifestMeta.checkoutDir
+    const toolkitDir =
+      options.toolkitDir !== undefined
+        ? resolve(options.toolkitDir)
+        : checkoutDir !== undefined
+          ? resolve(resolveToolkitDir(options.site, checkoutDir))
+          : undefined
+    const inferredHomeDir = options.homeDir !== undefined ? resolve(options.homeDir) : (manifestMeta.homeDir ?? homedir())
+    const inferredPlatform: SupportedPlatform = manifestMeta.platform ?? resolveSupportedPlatform()
+
+    const canonicalBinDir =
+      options.binDir !== undefined ? resolve(options.binDir) : resolve(defaultBinDir(inferredHomeDir))
+    const canonicalDesktopOverrideTarget = resolve(
+      options.desktopOverrideTarget ?? defaultOverrideTarget(inferredPlatform, options.env ?? process.env, inferredHomeDir),
+    )
+
+    const effectiveLegacyOwners = options.legacyOwners ?? options.site?.legacyOwners
+    const effectiveExtraShims = options.extraShims ?? options.site?.extraShims
+    const context: RemoveArtifactContext = {
+      configDir,
+      ...(checkoutDir !== undefined ? { checkoutDir } : {}),
+      ...(toolkitDir !== undefined && toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+      ...(options.site?.pluginPaths !== undefined ? { pluginPaths: options.site.pluginPaths } : {}),
+      ...(effectiveExtraShims !== undefined ? { extraShims: effectiveExtraShims } : {}),
+      homeDir: inferredHomeDir,
+      binDir: canonicalBinDir,
+      desktopOverrideTarget: canonicalDesktopOverrideTarget,
+      platform: inferredPlatform,
+      dryRun,
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(effectiveLegacyOwners !== undefined ? { legacyOwners: effectiveLegacyOwners } : {}),
+      ...(options.deps !== undefined ? { deps: options.deps } : {}),
+    }
+
+    const reversed = [...state.managedArtifacts].reverse()
+    const scheduledArtifacts = reversed.filter((artifact) => artifact.kind === "scheduled-check")
+    const scheduleDeps: ScheduleDependencies = {
+      ...(options.deps?.runScheduleCommand !== undefined ? { runCommand: options.deps.runScheduleCommand } : {}),
+      ...(options.deps?.getUid !== undefined ? { getUid: options.deps.getUid } : {}),
+    }
+    let handledScheduledGroup = false
+
+    for (const artifact of reversed) {
+      if (artifact.kind === "scheduled-check") {
+        if (handledScheduledGroup) continue
+        handledScheduledGroup = true
+        const outcome = removeManagedScheduledChecks({
+          configDir,
+          homeDir: inferredHomeDir,
+          platform: inferredPlatform,
+          dryRun,
+          env: options.env,
+          deps: scheduleDeps,
+          trackedArtifacts: scheduledArtifacts,
+          updateSyncState: false,
+          isProtectedPath: (targetPath) => isProtectedUserPath(targetPath, configDir),
+          legacyMarkerPrefixes: effectiveLegacyOwners?.scheduleMarkerPrefixes,
+        })
+        for (const item of outcome.items) {
+          actions.push({
+            kind: item.kind,
+            path: item.path,
+            status: item.status,
+            detail: item.detail,
+          })
+        }
+        if (!outcome.ok) {
+          if (outcome.errors.length > 0) {
+            errors.push(...outcome.errors)
+          } else {
+            for (const item of outcome.items) {
+              if (item.status === "refused") errors.push(item.detail)
+            }
+          }
+        }
+        continue
+      }
+      const action = removeManagedArtifact(artifact, context)
+      actions.push(action)
+      if (action.status === "refused") {
+        errors.push(action.detail)
+      }
+    }
+
+    if (hasHandoffFile || lstatSync(handoffFile, { throwIfNoEntry: false }) !== undefined) {
+      const handoffAction = removeSyncHandoff(configDir, {
+        ...handoffOpts,
+        dryRun,
+      })
+      actions.push(handoffAction)
+      if (handoffAction.status === "refused") {
+        errors.push(handoffAction.detail)
+      }
+    }
+
+    if (errors.length === 0) {
+      if (dryRun) {
         actions.push({
           kind: "sync-state",
           path: statePath,
-          status: "removed",
-          detail: `Removed ${statePath}.`,
+          status: "planned",
+          detail: `Would remove ${statePath}.`,
         })
-      } catch (error) {
-        const detail = `Failed to remove ${statePath}: ${error instanceof Error ? error.message : String(error)}`
-        actions.push({ kind: "sync-state", path: statePath, status: "refused", detail })
-        errors.push(detail)
+      } else if (existsSync(statePath)) {
+        try {
+          unlinkSync(statePath)
+          actions.push({
+            kind: "sync-state",
+            path: statePath,
+            status: "removed",
+            detail: `Removed ${statePath}.`,
+          })
+        } catch (error) {
+          const detail = `Failed to remove ${statePath}: ${error instanceof Error ? error.message : String(error)}`
+          actions.push({ kind: "sync-state", path: statePath, status: "refused", detail })
+          errors.push(detail)
+        }
+      } else {
+        actions.push({
+          kind: "sync-state",
+          path: statePath,
+          status: "skipped",
+          detail: `${statePath} is already absent.`,
+        })
       }
     } else {
       actions.push({
         kind: "sync-state",
         path: statePath,
         status: "skipped",
-        detail: `${statePath} is already absent.`,
+        detail: `Preserved ${statePath} because ${errors.length} artifact(s) could not be removed cleanly.`,
       })
     }
-  } else {
-    actions.push({
-      kind: "sync-state",
-      path: statePath,
-      status: "skipped",
-      detail: `Preserved ${statePath} because ${errors.length} artifact(s) could not be removed cleanly.`,
-    })
+
+    return {
+      ok: errors.length === 0,
+      exitCode: errors.length === 0 ? EXIT_OK : EXIT_ERROR,
+      dryRun,
+      actions,
+      errors,
+    }
   }
 
-  return {
-    ok: errors.length === 0,
-    exitCode: errors.length === 0 ? EXIT_OK : EXIT_ERROR,
-    dryRun,
-    actions,
-    errors,
+  // Dry-run remains strictly read-only; if configDir does not exist yet, avoid creating it just to lock.
+  if (dryRun || lstatSync(configDir, { throwIfNoEntry: false }) === undefined) {
+    return runUninstall(undefined)
+  }
+
+  // Hold `.sync-handoff.lock` across preflight, managed artifact removal, and final handoff/state
+  // cleanup so a concurrent scheduler cannot create a new handoff while artifacts are being removed.
+  try {
+    return withHandoffLock(
+      configDir,
+      { checkPid: options.deps?.isPidAlive, retryMs: 300 },
+      (lock) => runUninstall(lock),
+    )
+  } catch (error) {
+    const detail = `Refusing to uninstall while handoff lock is unavailable: ${redactDiagnosticText(error instanceof Error ? error.message : String(error))}`
+    actions.push({
+      kind: "sync-handoff",
+      path: handoffFile,
+      status: "refused",
+      detail,
+    })
+    errors.push(detail)
+    return {
+      ok: false,
+      exitCode: EXIT_ERROR,
+      dryRun,
+      actions,
+      errors,
+    }
   }
 }

@@ -15,6 +15,7 @@ import {
   type CompileProbes,
 } from "./engine/index.ts"
 import { agentsInstructionsPath, buildSyncInstructions } from "./instructions.ts"
+import { inspectSyncHandoff } from "./handoff.ts"
 import {
   EXIT_ERROR,
   EXIT_MIGRATION_REQUIRED,
@@ -49,6 +50,11 @@ export type CheckReasonKind =
   | "lockfile-drift"
   | "patch-drift"
   | "pending-restart"
+  | "handoff-active"
+  | "handoff-stale"
+  | "handoff-failed"
+  | "handoff-expired"
+  | "handoff-invalid"
   | "workspace-links"
   | "preserve-symlinks"
   | "sync-state-missing"
@@ -138,6 +144,7 @@ export type CheckDependencies = {
     spec: NotifierCommandSpec,
     env: NodeJS.ProcessEnv,
   ) => Promise<NotifierCommandResult> | NotifierCommandResult
+  readonly isPidAlive?: (pid: number) => boolean
 }
 
 export type CheckOptions = {
@@ -174,6 +181,7 @@ const HARD_ERROR_KINDS = new Set<CheckReasonKind>([
   "preserve-symlinks",
   "sync-state-missing",
   "sync-state-invalid",
+  "handoff-invalid",
   "manifest-missing",
   "manifest-invalid",
   "compile-error",
@@ -696,10 +704,50 @@ export async function runCheck(options: CheckOptions): Promise<CheckResult> {
 
   const pendingRestart = syncState?.pendingRestart ?? null
   if (pendingRestart !== null) {
+    const desktopSuffix =
+      pendingRestart.level === "service+desktop" && !pendingRestart.command.toLowerCase().includes("desktop")
+        ? ", then quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+        : ""
     reasons.push({
       kind: "pending-restart",
       detail: `Pending ${pendingRestart.level} restart: ${pendingRestart.reason}`,
-      hint: `Run: ${pendingRestart.command}`,
+      hint: `Run: ${pendingRestart.command}${desktopSuffix}`,
+    })
+  }
+
+  // 3b. sync-handoff.json inspection (read-only)
+  const inspectedHandoff = inspectSyncHandoff(configDir, {
+    ...(options.deps?.isPidAlive !== undefined ? { isPidAlive: options.deps.isPidAlive } : {}),
+  })
+  if (inspectedHandoff.state === "active") {
+    reasons.push({
+      kind: "handoff-active",
+      detail: `Detached handoff is currently ${inspectedHandoff.handoff.status} (pid ${inspectedHandoff.handoff.pid}; deadline ${inspectedHandoff.handoff.deadlineAt}; log: ${inspectedHandoff.handoff.logPath}).`,
+      hint: "End active chats so the detached handoff can finish applying and restarting.",
+    })
+  } else if (inspectedHandoff.state === "stale") {
+    reasons.push({
+      kind: "handoff-stale",
+      detail: `Detached handoff in ${inspectedHandoff.path} is stale (worker pid ${inspectedHandoff.handoff.pid} is not running while status is ${inspectedHandoff.handoff.status}).`,
+      hint: `Inspect ${inspectedHandoff.handoff.logPath} and re-run \`oc-sync apply --restart\`.`,
+    })
+  } else if (inspectedHandoff.state === "failed") {
+    reasons.push({
+      kind: "handoff-failed",
+      detail: `Last detached handoff failed: ${inspectedHandoff.handoff.error ?? "unknown error"} (log: ${inspectedHandoff.handoff.logPath}).`,
+      hint: `Inspect ${inspectedHandoff.handoff.logPath} and re-run \`oc-sync apply --restart\`.`,
+    })
+  } else if (inspectedHandoff.state === "expired") {
+    reasons.push({
+      kind: "handoff-expired",
+      detail: `Last detached handoff expired before sessions became idle (${inspectedHandoff.handoff.error ?? inspectedHandoff.handoff.deadlineAt}).`,
+      hint: "Re-run `oc-sync apply --restart` when ready to end the chat turn, or run `oc-sync apply` from an external terminal when idle.",
+    })
+  } else if (inspectedHandoff.state === "invalid") {
+    reasons.push({
+      kind: "handoff-invalid",
+      detail: `sync-handoff.json is invalid: ${inspectedHandoff.error}`,
+      hint: `Inspect or remove ${inspectedHandoff.path} before running \`oc-sync apply --restart\`.`,
     })
   }
 

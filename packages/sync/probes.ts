@@ -111,6 +111,13 @@ export function detectSurface(options: { readonly platform?: NodeJS.Platform; re
 
 // ---- The running service ----
 
+export type BusySessionModel = {
+  readonly sessionID: string
+  readonly providerID: string | null
+  readonly modelID?: string
+  readonly error?: string
+}
+
 export type LiveServiceStatus =
   | {
     readonly state: "running"
@@ -118,6 +125,8 @@ export type LiveServiceStatus =
     readonly pid: number
     readonly version: string
     readonly busySessions: readonly string[]
+    /** Populated only when `includeBusySessionModels` is requested. */
+    readonly busySessionModels?: readonly BusySessionModel[]
     /** Null unless asked for and answered. */
     readonly plugins: readonly unknown[] | null
     readonly pluginsError?: string
@@ -133,9 +142,11 @@ export type ProbeLiveServiceOptions = {
   readonly fetchImpl?: typeof fetch
   readonly isPidAlive?: (pid: number) => boolean
   readonly includePlugins?: boolean
+  readonly includeBusySessionModels?: boolean
 }
 
-function pidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
     return true
@@ -147,12 +158,33 @@ function pidAlive(pid: number): boolean {
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 
+function extractModelRef(value: unknown): { readonly providerID: string; readonly modelID?: string } | null {
+  if (!isObject(value)) return null
+  const providerID = typeof value.providerID === "string" ? value.providerID.trim() : ""
+  if (providerID === "") return null
+  const modelID = typeof value.id === "string" && value.id.trim() !== "" ? value.id.trim() : undefined
+  return modelID !== undefined ? { providerID, modelID } : { providerID }
+}
+
+function parseActiveSessionEntry(sessionID: string, value: unknown): boolean {
+  if (sessionID.trim().length === 0) {
+    throw new Error("GET /api/session/active returned an empty session ID")
+  }
+  if (value === true) return true
+  if (value === false || value === null) return false
+  if (isObject(value)) {
+    if (value.type === "running") return true
+    if (value.type === "idle") return false
+  }
+  throw new Error(`GET /api/session/active returned malformed status entry for session ${JSON.stringify(sessionID)}`)
+}
+
 /**
  * Asks the registered service which sessions are busy, over loopback HTTP only. `opencode api` is never used, because it
  * restarts a service it cannot reach. Anything short of a clear answer is `unreachable`, never "idle".
  */
 export async function probeLiveService(options: ProbeLiveServiceOptions): Promise<LiveServiceStatus> {
-  const { registrationFile = join(options.stateDir, "service.json"), timeoutMs = 2500, fetchImpl = fetch, isPidAlive = pidAlive } = options
+  const { registrationFile = join(options.stateDir, "service.json"), timeoutMs = 2500, fetchImpl = fetch, isPidAlive: checkPidAlive = isPidAlive } = options
   const regStat = lstatSync(registrationFile, { throwIfNoEntry: false })
   if (regStat === undefined) return { state: "not-running", reason: "No service is registered" }
   if (regStat.isSymbolicLink() || !regStat.isFile()) {
@@ -182,7 +214,7 @@ export async function probeLiveService(options: ProbeLiveServiceOptions): Promis
   if (!isObject(registration)) return { state: "unreachable", reason: "The service registration is not an object" }
   const { pid, version, url: address, password } = registration
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return { state: "unreachable", reason: "The service registration has no valid pid" }
-  if (!isPidAlive(pid)) return { state: "not-running", reason: `The registered service (pid ${pid}) has exited` }
+  if (!checkPidAlive(pid)) return { state: "not-running", reason: `The registered service (pid ${pid}) has exited` }
   if (typeof version !== "string" || version === "") return { state: "unreachable", pid, reason: "The service registration has no version" }
 
   let server: ServerOptions
@@ -209,10 +241,61 @@ export async function probeLiveService(options: ProbeLiveServiceOptions): Promis
       return { plugins: null, pluginsError: messageOf(error) }
     }
   }
+  const probeBusySessionModel = async (sessionID: string): Promise<BusySessionModel> => {
+    const encodedID = encodeURIComponent(sessionID)
+    try {
+      const infoBody = await get(`/api/session/${encodedID}`)
+      const info = isObject(infoBody) && isObject(infoBody.data) ? infoBody.data : null
+      if (info === null) {
+        return { sessionID, providerID: null, error: `GET /api/session/${encodedID} returned no session object` }
+      }
+      const direct = extractModelRef(info.model)
+      if (direct !== null) {
+        return { sessionID, ...direct }
+      }
+      // Sessions running on a default model without an explicit model selection may omit `Session.Info.model`;
+      // fall back to active context messages, inspecting ONLY assistant replies after the latest user message
+      // (current turn only — never fall back to an earlier turn's assistant model).
+      const contextBody = await get(`/api/session/${encodedID}/context`)
+      const messages = isObject(contextBody) && Array.isArray(contextBody.data) ? contextBody.data : null
+      if (messages !== null) {
+        let lastTurnBoundaryIdx = -1
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const entry = messages[i]
+          if (
+            isObject(entry) &&
+            (entry.type === "user" || entry.type === "synthetic" || entry.type === "idle")
+          ) {
+            lastTurnBoundaryIdx = i
+            break
+          }
+        }
+        if (lastTurnBoundaryIdx >= 0) {
+          for (let i = messages.length - 1; i > lastTurnBoundaryIdx; i -= 1) {
+            const entry = messages[i]
+            if (!isObject(entry) || entry.type !== "assistant") continue
+            const ref = extractModelRef(entry.model)
+            if (ref !== null) return { sessionID, ...ref }
+          }
+        }
+      }
+      return { sessionID, providerID: null, error: "Session has no active model providerID" }
+    } catch (error) {
+      return { sessionID, providerID: null, error: redactDiagnosticText(messageOf(error)) }
+    }
+  }
   try {
     const [body, plugins] = await Promise.all([get("/api/session/active"), listPlugins()])
     if (!isObject(body) || !isObject(body.data)) throw new Error("GET /api/session/active returned no session map")
-    return { state: "running", url, pid, version, busySessions: Object.entries(body.data).filter(([, value]) => Boolean(value)).map(([id]) => id).sort(), ...plugins }
+    const busySessions = Object.entries(body.data)
+      .filter(([id, value]) => parseActiveSessionEntry(id, value))
+      .map(([id]) => id)
+      .sort()
+    if (options.includeBusySessionModels === true) {
+      const busySessionModels = await Promise.all(busySessions.map(probeBusySessionModel))
+      return { state: "running", url, pid, version, busySessions, busySessionModels, ...plugins }
+    }
+    return { state: "running", url, pid, version, busySessions, ...plugins }
   } catch (error) {
     return { state: "unreachable", url, pid, reason: messageOf(error) }
   }

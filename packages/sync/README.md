@@ -65,6 +65,17 @@ Common flags accepted where relevant: `--config-dir <path>`, `--checkout-dir <pa
 | `1` | `EXIT_ERROR` | Hard error or failure (missing/malformed `machine.json` or `sync-state.json`, compile failure, broken workspace links, `--preserve-symlinks` active, doctor failures, uninstall refusals, or scheduler registration failure) |
 | `2` | `EXIT_MIGRATION_REQUIRED` | Human decision required: unsupported `schemaVersion`, removed or renamed pack or preset, or an override whose expected value drifted |
 
+## Pre-write provider policy gate & detached idle-wait handoff
+
+Before modifying any live configuration or managed artifacts under `<configDir>`, `oc-sync apply` compares the existing live config's `provider.use` policies against the compiled config. When the live config is absent, unparseable, lacked a deny-all `provider.use` rule, or the new config newly denies a previously allowed provider, `apply` probes the live OpenCode service over loopback HTTP (`GET /api/session/active` with strict status parsing plus `GET /api/session/<id>`, falling back to current-turn assistant messages after the latest user message in `GET /api/session/<id>/context`) after staged config and isolated model-load validation and again after checkout-only native-helper builds immediately before live backups and writes:
+
+- **Identical or expanding policies:** the gate does not trigger; Day-2 applies with busy sessions proceed and defer service restarts as usual.
+- **Affected busy session or unreachable service at the initial gate:** `apply` (including `init` without `--no-apply`) refuses cleanly (`exit 1`) leaving live configuration and managed artifacts (`opencode.jsonc`, `AGENTS.md`, `sync-state.json`, CLI shims, skills, and Desktop overrides) untouched—while earlier manifest migration (`machine.json`) or checkout-local dependency/patch preparation may already have run—and advises running `oc-sync apply --restart` or applying from an external terminal when idle.
+- **Affected session starting after that gate:** the policy is re-checked immediately before `opencode.jsonc` is swapped. A denied session (or unreachable service) at this point still refuses the swap (`exit 1`) and leaves `opencode.jsonc` and `AGENTS.md` unchanged, but CLI shims, skills, and Desktop overrides may already have been reconciled; any such changes are recorded in `sync-state.json`.
+- **Unknown model:** a busy session on the default model names it only in its current-turn assistant replies, so until the current turn's reply begins it counts as affected.
+- **In-chat `oc-sync apply --restart`:** when `OPENCODE_SESSION_ID` matches a session currently in `busySessions` and either the policy gate detected an affected session or a service restart is required, `apply --restart` leaves live configuration and managed artifacts (`opencode.jsonc`, `AGENTS.md`, `sync-state.json`, shims, skills, overrides) untouched (earlier manifest migration or checkout dependency/patch preparation may already have run), claims an exclusive atomic reservation with a random ownership token and carried-forward `requiredActivation` obligations in `<configDir>/sync-handoff.json` (`0600` on POSIX), opens a unique per-attempt private log file (`sync-handoff-<token>.log` via `O_CREAT | O_EXCL`), spawns a detached idle-wait worker (`shell: false`, non-symlink entrypoint, with `OPENCODE_SESSION_ID` and `OPENCODE_PARENT_SESSION_ID` stripped from both the worker and service-restart environments), and exits `0` (`handoffScheduled: true`) with closing instructions recommending a new chat after setup. On `--dry-run`, it previews the planned handoff with zero writes and zero process spawn.
+- **Worker lifecycle & observability:** the detached worker verifies reservation ownership (`token` + `pid`) before every state transition and immediately before `apply`, rejects direct `apply-handoff` calls without matching reservation ownership or with unsupported flags such as `--dry-run`, polls until all sessions are idle before its deadline (default 1500 ms interval, 15 minute deadline), applies with `--restart --no-git --non-interactive` honoring carried-forward `requiredActivation`, treats incomplete service activation (`pendingRestart.level` of `service` or `service+desktop`) as `failed`, updates `sync-handoff.json` (`waiting` -> `applying` -> `applied` / `failed` / `expired`), and exits non-zero on `failed` or `expired`. `oc-sync check` and `oc-sync doctor` surface active, stale, failed, expired, or invalid handoffs; a subsequent successful direct `apply` clears superseded terminal/stale records; `oc-sync uninstall` validates `sync-handoff.json` before removing any managed artifact and removes valid inactive records fail-closed.
+
 ## Day-2 workflow
 
 1. Check status without changing anything:
@@ -133,6 +144,7 @@ Installed scheduler files are tracked in `sync-state.json` under `managedArtifac
 - `apply.ts`: declarative reconciler, workspace bootstrap handoff, safe activation, and `sync-state.json` persistence.
 - `doctor.ts`: cross-platform health diagnostics (`runDoctor`).
 - `fleet.ts`: concurrent hardened SSH fleet deployer (`deployFleet`, `buildFleetRemoteCommand`).
+- `handoff.ts`: detached idle-wait handoff state (`sync-handoff.json`), single-flight guard, spawner, polling worker, and session-env stripping.
 - `uninstall.ts`: fail-closed reverse-order uninstaller (`uninstallMachine`, `removeManagedArtifact`).
 - `instructions.ts`: shared four-layer instruction compiler/receipt/reconciler (`rules/core/`, `rules/personal/` where present, enabled pack fragments, Layer 4 inventory + optional `machine-local.md`).
 - `parity.ts`: `compareConfigParity` across legacy and workspace plugin layouts.
@@ -150,5 +162,6 @@ Both live in OpenCode's configuration directory (`$XDG_CONFIG_HOME/opencode`, or
 | --- | --- |
 | `machine.json` | Desired machine declaration. The site defines its packs, presets and accounts |
 | `sync-state.json` | Receipt of the last sync: commit, hashes, known packs, pending restart, and managed artifacts. Written by `oc-sync` only |
+| `sync-handoff.json` | State record (`0600` on POSIX) for a detached idle-wait handoff scheduled by in-chat `oc-sync apply --restart` (`waiting`, `applying`, `applied`, `failed`, or `expired`). Inspected by `check`/`doctor` and removed fail-closed by `uninstall` |
 
 An unknown or malformed `sync-state.json` is refused because `uninstall` removes what it lists. One with another `schemaVersion` throws `SyncStateSchemaVersionError` (exit code `2`).

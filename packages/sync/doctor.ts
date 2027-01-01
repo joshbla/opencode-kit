@@ -38,6 +38,7 @@ import {
   readInstructionReceipt,
 } from "./instructions.ts"
 import { checkNativeHelpers } from "./native-helpers.ts"
+import { inspectSyncHandoff } from "./handoff.ts"
 import { getScheduleStatus, type ScheduleDependencies, type ScheduleStatusResult } from "./schedule.ts"
 import { checkSkills } from "./skills.ts"
 import {
@@ -122,6 +123,7 @@ export type DoctorDependencies = {
     configDir: string
     opencodeBin: string
   }) => Promise<{ readonly ok: boolean; readonly detail: string }> | { readonly ok: boolean; readonly detail: string }
+  readonly isPidAlive?: (pid: number) => boolean
 }
 
 export type DoctorOptions = {
@@ -926,10 +928,15 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
     const warnings: string[] = []
     const hints: string[] = []
     if (syncState.pendingRestart !== null) {
+      const desktopSuffix =
+        syncState.pendingRestart.level === "service+desktop" &&
+        !syncState.pendingRestart.command.toLowerCase().includes("desktop")
+          ? ", then quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+          : ""
       warnings.push(
         `Pending ${syncState.pendingRestart.level} restart: ${syncState.pendingRestart.reason}`,
       )
-      hints.push(`Run: ${syncState.pendingRestart.command}`)
+      hints.push(`Run: ${syncState.pendingRestart.command}${desktopSuffix}`)
     }
     if (syncState.appliedCommit !== null && existsSync(join(checkoutDir, ".git"))) {
       const head = runGit(["rev-parse", "HEAD"], checkoutDir)
@@ -957,6 +964,53 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
         detail: `sync-state.json is clean (${syncState.managedArtifacts.length} managed artifact(s), no pending restart).`,
       })
     }
+  }
+
+  // 6a. Detached handoff status (reported when sync-handoff.json is present)
+  const inspectedHandoff = inspectSyncHandoff(configDir, {
+    ...(options.deps?.isPidAlive !== undefined ? { isPidAlive: options.deps.isPidAlive } : {}),
+  })
+  if (inspectedHandoff.state === "applied") {
+    checks.push({
+      id: "sync-handoff",
+      status: "pass",
+      detail: `Last detached handoff completed (${inspectedHandoff.handoff.summary ?? inspectedHandoff.handoff.finishedAt ?? inspectedHandoff.handoff.startedAt}).`,
+    })
+  } else if (inspectedHandoff.state === "active") {
+    checks.push({
+      id: "sync-handoff",
+      status: "warn",
+      detail: `Detached handoff is currently ${inspectedHandoff.handoff.status} (pid ${inspectedHandoff.handoff.pid}; deadline ${inspectedHandoff.handoff.deadlineAt}; log: ${inspectedHandoff.handoff.logPath}).`,
+      hint: "End active chats so the detached handoff can finish applying and restarting.",
+    })
+  } else if (inspectedHandoff.state === "stale") {
+    checks.push({
+      id: "sync-handoff",
+      status: "warn",
+      detail: `Stale detached handoff in ${inspectedHandoff.path}: worker pid ${inspectedHandoff.handoff.pid} is no longer running while status was ${inspectedHandoff.handoff.status}.`,
+      hint: `Inspect ${inspectedHandoff.handoff.logPath} and re-run \`oc-sync apply --restart\`.`,
+    })
+  } else if (inspectedHandoff.state === "expired") {
+    checks.push({
+      id: "sync-handoff",
+      status: "warn",
+      detail: `Last detached handoff expired without modifying live files (${inspectedHandoff.handoff.error ?? inspectedHandoff.handoff.deadlineAt}).`,
+      hint: "Re-run `oc-sync apply --restart` when ready to end the chat turn, or run `oc-sync apply` from an external terminal when idle.",
+    })
+  } else if (inspectedHandoff.state === "failed") {
+    checks.push({
+      id: "sync-handoff",
+      status: "fail",
+      detail: `Last detached handoff failed: ${inspectedHandoff.handoff.error ?? "unknown error"} (log: ${inspectedHandoff.handoff.logPath}).`,
+      hint: `Inspect ${inspectedHandoff.handoff.logPath} and re-run \`oc-sync apply --restart\`.`,
+    })
+  } else if (inspectedHandoff.state === "invalid") {
+    checks.push({
+      id: "sync-handoff",
+      status: "fail",
+      detail: `sync-handoff.json is invalid: ${inspectedHandoff.error}`,
+      hint: `Inspect or remove ${inspectedHandoff.path}.`,
+    })
   }
 
   // 6b. Optional scheduled check health (only checked when installed/tracked)

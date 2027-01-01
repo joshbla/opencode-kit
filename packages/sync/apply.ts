@@ -74,6 +74,7 @@ import {
   readPermissionRules,
   readPluginEntries,
   readPolicies,
+  readProviders,
 } from "./config-layout.ts"
 import {
   backupUnmanagedInstructionFiles,
@@ -108,11 +109,20 @@ import {
 } from "./migrations.ts"
 import {
   createHostProbes,
+  isPidAlive as defaultIsPidAlive,
   probeLiveService,
   redactDiagnosticText,
   type LiveServiceStatus,
   type ProbeLiveServiceOptions,
 } from "./probes.ts"
+import {
+  inspectSyncHandoff,
+  removeSyncHandoff,
+  scheduleDetachedHandoff,
+  stripSessionEnv,
+  type HandoffRequiredActivation,
+  type SyncHandoffState,
+} from "./handoff.ts"
 import {
   assertPathOutsideSecrets,
   assertSafeBackupDir,
@@ -213,6 +223,8 @@ export type ApplyDependencies = {
   readonly touchConfig?: (configPath: string) => void
   readonly detectHost?: typeof defaultDetectHost
   readonly detectOpencodeVersion?: (checkoutDir: string) => string | null
+  readonly scheduleHandoff?: typeof scheduleDetachedHandoff
+  readonly isPidAlive?: (pid: number) => boolean
 }
 
 export type ApplyOptions = {
@@ -232,6 +244,12 @@ export type ApplyOptions = {
   readonly bootstrapNpmInstalled?: boolean
   /** Pre-bootstrap `package-lock.json` sha256 passed by `scripts/oc-sync.ts` for drift verification. */
   readonly bootstrapLockfileHash?: string | null
+  /** Explicit CLI entrypoint script for spawning a detached idle-wait handoff worker. */
+  readonly workerEntrypoint?: string
+  /** Internal flag set when invoked by the detached idle-wait handoff worker itself. */
+  readonly fromHandoffWorker?: boolean
+  /** Activation obligations carried forward from the parent apply before detached handoff. */
+  readonly requiredActivation?: HandoffRequiredActivation
   readonly binDir?: string
   readonly env?: NodeJS.ProcessEnv
   readonly probes?: CompileProbes
@@ -258,6 +276,8 @@ export type ApplyResult = {
   readonly guidance: readonly string[]
   readonly newOptionalPacks: readonly string[]
   readonly state: SyncState | null
+  readonly handoffScheduled?: boolean
+  readonly handoff?: SyncHandoffState
 }
 
 const EXPECTED_SCHEMA_URL = "https://opencode.ai/config.json"
@@ -1007,14 +1027,14 @@ function configuredPlugins(config: unknown): readonly { readonly spec: string; r
   return readPluginEntries(config)
 }
 
-/** The environment of this machine's own service, without any configuration override inherited from the caller. */
-function buildServiceEnv(baseEnv: NodeJS.ProcessEnv, xdg: {
+/** The environment of this machine's own service, without any configuration override or session identity inherited from the caller. */
+export function buildServiceEnv(baseEnv: NodeJS.ProcessEnv, xdg: {
   readonly configHome: string
   readonly dataHome: string
   readonly stateHome: string
   readonly cacheHome: string
 }): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  const env: NodeJS.ProcessEnv = stripSessionEnv(baseEnv)
   delete env.OPENCODE_CONFIG
   delete env.OPENCODE_CONFIG_DIR
   delete env.OPENCODE_CONFIG_CONTENT
@@ -1453,13 +1473,282 @@ function legacyPluginUrlsMigrated(
   )
 }
 
-function buildRestartCommand(level: "service" | "desktop" | "service+desktop"): string {
-  if (level === "service+desktop") {
-    return "opencode service restart && quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+export type ProviderPolicyStatement = {
+  readonly action: "provider.use"
+  readonly resource: string
+  readonly effect: "allow" | "deny"
+}
+
+export type AffectedBusySession =
+  | { readonly sessionID: string; readonly reason: "denied"; readonly providerID: string; readonly modelID?: string }
+  | { readonly sessionID: string; readonly reason: "unreadable"; readonly detail: string }
+
+function policyWildcardMatch(input: string, pattern: string, ignoreCase: boolean): boolean {
+  const normalized = input.replaceAll("\\", "/")
+  let escaped = pattern
+    .replaceAll("\\", "/")
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".")
+  if (escaped.endsWith(" .*")) escaped = `${escaped.slice(0, -3)}( .*)?`
+  return new RegExp(`^${escaped}$`, ignoreCase ? "si" : "s").test(normalized)
+}
+
+/**
+ * Extracts normalized `provider.use` policy statements from a parsed OpenCode config
+ * (supporting V1 `enabled_providers`/`disabled_providers`, `experimental.policies`, and top-level `policies`).
+ * Returns `null` if the config or any policy statement is malformed.
+ */
+export function extractProviderPolicies(config: unknown): readonly ProviderPolicyStatement[] | null {
+  if (!isJsonObject(config)) return null
+  const out: ProviderPolicyStatement[] = []
+
+  if (config.enabled_providers !== undefined) {
+    if (!Array.isArray(config.enabled_providers)) return null
+    const values: string[] = []
+    for (const item of config.enabled_providers) {
+      if (typeof item !== "string" || item.trim() === "") return null
+      values.push(item.trim())
+    }
+    if (values.length > 0 || config.enabled_providers.length === 0) {
+      out.push({ action: "provider.use", resource: "*", effect: "deny" })
+      for (const resource of values) {
+        out.push({ action: "provider.use", resource, effect: "allow" })
+      }
+    }
   }
-  return level === "desktop"
-    ? "Quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
-    : "opencode service restart"
+
+  if (config.disabled_providers !== undefined) {
+    if (!Array.isArray(config.disabled_providers)) return null
+    for (const item of config.disabled_providers) {
+      if (typeof item !== "string" || item.trim() === "") return null
+      out.push({ action: "provider.use", resource: item.trim(), effect: "deny" })
+    }
+  }
+
+  if (config.experimental !== undefined && !isJsonObject(config.experimental)) return null
+  const expPolicies = isJsonObject(config.experimental) ? config.experimental.policies : undefined
+  if (expPolicies !== undefined && !Array.isArray(expPolicies)) return null
+  if (config.policies !== undefined && !Array.isArray(config.policies)) return null
+
+  for (const raw of readPolicies(config)) {
+    if (!isJsonObject(raw)) return null
+    if (typeof raw.action !== "string" || typeof raw.resource !== "string") return null
+    if (raw.effect !== "allow" && raw.effect !== "deny") return null
+    if (raw.action === "provider.use") {
+      out.push({ action: "provider.use", resource: raw.resource, effect: raw.effect })
+    }
+  }
+  return out
+}
+
+/** Evaluates OpenCode's last-match-wins `provider.use` policy decision (default: allow). */
+export function isProviderDeniedByPolicies(
+  policies: readonly ProviderPolicyStatement[],
+  providerID: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const ignoreCase = platform === "win32"
+  const matched = policies.findLast((policy) => policyWildcardMatch(providerID, policy.resource, ignoreCase))
+  return matched?.effect === "deny"
+}
+
+/**
+ * Returns true if applying `compiledConfig` over `previousConfigText` could newly deny any
+ * provider that was previously allowed (including when live config is absent, unparseable,
+ * or lacked a catch-all `provider.use * deny` policy).
+ */
+export function couldPoliciesNewlyDenyProvider(
+  previousConfigText: string | null,
+  compiledConfig: unknown,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (previousConfigText === null) return true
+  let previousParsed: unknown
+  try {
+    previousParsed = parseJsonc(previousConfigText)
+  } catch {
+    return true
+  }
+  const prevPolicies = extractProviderPolicies(previousParsed)
+  const nextPolicies = extractProviderPolicies(compiledConfig)
+  if (prevPolicies === null || nextPolicies === null) return true
+  if (isDeepStrictEqual(prevPolicies, nextPolicies)) return false
+
+  const lastPrevStar = prevPolicies.findLast((policy) => policy.resource === "*")
+  const prevDeniesUnlisted = lastPrevStar?.effect === "deny"
+  if (!prevDeniesUnlisted) {
+    return nextPolicies.some((policy) => policy.effect === "deny")
+  }
+
+  for (const stmt of prevPolicies) {
+    if (stmt.effect !== "allow") continue
+    if (stmt.resource.includes("*") || stmt.resource.includes("?")) {
+      const nextMatch = nextPolicies.findLast((policy) => policy.resource === stmt.resource)
+      if (nextMatch?.effect !== "allow") return true
+      const nextIdx = nextPolicies.lastIndexOf(nextMatch)
+      const laterDeny = nextPolicies.slice(nextIdx + 1).some((policy) => policy.effect === "deny")
+      if (laterDeny) return true
+      continue
+    }
+    if (
+      !isProviderDeniedByPolicies(prevPolicies, stmt.resource, platform) &&
+      isProviderDeniedByPolicies(nextPolicies, stmt.resource, platform)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export function evaluateBusySessionsAgainstPolicies(
+  serviceStatus: Extract<LiveServiceStatus, { readonly state: "running" }>,
+  compiledConfig: unknown,
+  platform: NodeJS.Platform = process.platform,
+): readonly AffectedBusySession[] {
+  if (serviceStatus.busySessions.length === 0) return []
+  const nextPolicies = extractProviderPolicies(compiledConfig)
+  const modelMap = new Map(
+    (serviceStatus.busySessionModels ?? []).map((entry) => [entry.sessionID, entry] as const),
+  )
+  const affected: AffectedBusySession[] = []
+  for (const sessionID of serviceStatus.busySessions) {
+    if (nextPolicies === null) {
+      affected.push({
+        sessionID,
+        reason: "unreadable",
+        detail: "compiled provider policies could not be parsed",
+      })
+      continue
+    }
+    const model = modelMap.get(sessionID)
+    if (model === undefined || model.providerID === null) {
+      affected.push({
+        sessionID,
+        reason: "unreadable",
+        detail: model?.error ?? "active provider could not be read from the live service",
+      })
+      continue
+    }
+    if (isProviderDeniedByPolicies(nextPolicies, model.providerID, platform)) {
+      affected.push({
+        sessionID,
+        reason: "denied",
+        providerID: model.providerID,
+        ...(model.modelID !== undefined ? { modelID: model.modelID } : {}),
+      })
+    }
+  }
+  return affected
+}
+
+function summarizeAffectedBusySessions(affected: readonly AffectedBusySession[]): string {
+  return affected
+    .map((entry) =>
+      entry.reason === "denied"
+        ? `${entry.sessionID} (provider "${entry.providerID}"${entry.modelID !== undefined ? `, model "${entry.modelID}"` : ""} would be denied)`
+        : `${entry.sessionID} (active model unreadable: ${entry.detail})`,
+    )
+    .join("; ")
+}
+
+function collectConfiguredModelsAndProviders(
+  compiled: CompiledMachine,
+  site: SyncSite,
+  checkoutDir: string,
+  platform: NodeJS.Platform,
+): { readonly providers: readonly string[]; readonly models: readonly string[] } {
+  const nextPolicies = extractProviderPolicies(compiled.config)
+  const isAllowed = (providerID: string): boolean =>
+    nextPolicies === null ? true : !isProviderDeniedByPolicies(nextPolicies, providerID, platform)
+
+  const providers = new Set<string>()
+  const models = new Set<string>()
+
+  if (nextPolicies !== null) {
+    for (const stmt of nextPolicies) {
+      if (stmt.effect === "allow" && !stmt.resource.includes("*") && !stmt.resource.includes("?") && isAllowed(stmt.resource)) {
+        providers.add(stmt.resource)
+      }
+    }
+  }
+  for (const id of Object.keys(readProviders(compiled.config))) {
+    if (isAllowed(id)) providers.add(id)
+  }
+
+  const recordModel = (raw: unknown): void => {
+    if (typeof raw !== "string") return
+    const trimmed = raw.trim()
+    const slash = trimmed.indexOf("/")
+    if (slash <= 0 || slash === trimmed.length - 1) return
+    const providerID = trimmed.slice(0, slash)
+    if (!isAllowed(providerID)) return
+    providers.add(providerID)
+    models.add(trimmed)
+  }
+
+  if (isJsonObject(compiled.config)) {
+    recordModel(compiled.config.model)
+    recordModel(compiled.config.small_model)
+  }
+  for (const agent of Object.values(readAgents(compiled.config))) {
+    if (!isAgentDisabled(agent)) {
+      recordModel(agent.model)
+    }
+  }
+  const expected = expectedModels(configuredPlugins(compiled.config), site, checkoutDir)
+  for (const providerID of expected.providers) {
+    if (isAllowed(providerID)) providers.add(providerID)
+  }
+  for (const modelRef of expected.models) {
+    recordModel(modelRef)
+  }
+
+  return {
+    providers: [...providers].sort(),
+    models: [...models].sort(),
+  }
+}
+
+function buildHandoffClosingGuidance(options: {
+  readonly statePath: string
+  readonly logPath: string
+  readonly needsDesktop: boolean
+  readonly providers: readonly string[]
+  readonly models: readonly string[]
+}): readonly string[] {
+  const lines: string[] = [
+    `1. End this turn now (do not start new work in this chat) and wait for the detached handoff to finish applying and restarting the service (state: ${options.statePath}, log: ${options.logPath}).`,
+  ]
+  let stepNum = 2
+  if (options.needsDesktop) {
+    lines.push(
+      `${stepNum}. Once the handoff finishes, quit and reopen OpenCode Desktop and approve any one-time override trust prompt.`,
+    )
+    stepNum += 1
+  }
+  const modelList = options.models.slice(0, 6).join(", ")
+  const moreModels = options.models.length > 6 ? ` (+${options.models.length - 6} more)` : ""
+  const providerList = options.providers.join(", ")
+  const modelHint =
+    options.models.length > 0
+      ? `configured models: ${modelList}${moreModels}${providerList.length > 0 ? `; providers: ${providerList}` : ""}; OAuth/device logins must be signed in first`
+      : providerList.length > 0
+        ? `configured providers: ${providerList}; OAuth/device logins must be signed in first`
+        : "OAuth/device logins must be signed in first"
+  lines.push(
+    `${stepNum}. Start a new chat after setup completes (recommended, because default-model setup chats on OpenCode 2.7.0 may have no pre-turn model selection record), or switch the model picker to an active configured model (${modelHint}).`,
+  )
+  stepNum += 1
+  lines.push(`${stepNum}. Run \`oc-sync doctor\` to verify health.`)
+  return lines
+}
+
+function buildRestartCommand(level: "service" | "desktop" | "service+desktop"): string {
+  if (level === "desktop") {
+    return "Quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+  }
+  return "opencode service restart"
 }
 
 function mergeRestartReasons(
@@ -1585,6 +1874,8 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       defaultRestartService({ ...opts, stockLauncher: site.stockLauncher }))
   const runTouchConfig = options.deps?.touchConfig ?? defaultTouchConfig
   const runDetectHost = options.deps?.detectHost ?? defaultDetectHost
+  const runScheduleHandoff = options.deps?.scheduleHandoff ?? scheduleDetachedHandoff
+  const checkPidAlive = options.deps?.isPidAlive ?? defaultIsPidAlive
 
   let cachedHostInfo: HostInfo | null | undefined
   const getHostInfo = (): HostInfo | null => {
@@ -1636,6 +1927,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     guidance,
     newOptionalPacks,
     state,
+    handoffScheduled: false,
   })
 
   // -------------------------------------------------------------------------
@@ -1761,7 +2053,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           ...forwardedFlags,
         ]
         const reexecEnv: NodeJS.ProcessEnv = {
-          ...process.env,
+          ...hostEnv,
           OC_SYNC_REEXEC: "1",
         }
         try {
@@ -2307,6 +2599,8 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   )
 
   let previousConfigText: string | null = null
+  const xdgPaths = machinePaths(manifest)
+  let policyGateNeeded = false
 
   try {
     writeFileSync(stagedConfigPath, compiled.renderedJsonc, {
@@ -2384,7 +2678,12 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     }
 
     // -------------------------------------------------------------------------
-    // Step 5: Automatic private pre-cutover backups (safe symlink inspection)
+    // Step 4d: Pre-write provider policy gate & detached idle-wait handoff
+    //          Runs BEFORE Step 5 backups and Step 6b-6f live mutations so
+    //          opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, and
+    //          overrides remain untouched when held or handed off (earlier
+    //          manifest migration and checkout dependency/patch preparation may
+    //          already have run).
     // -------------------------------------------------------------------------
     const legacyJsonStat = lstatSync(legacyJsonConfigPath, { throwIfNoEntry: false })
     previousConfigText = isRegularFile(liveConfigPath)
@@ -2392,6 +2691,442 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       : isRegularFile(legacyJsonConfigPath)
         ? readSafeTextFile(legacyJsonConfigPath, configDir)
         : null
+
+    if (!dryRun && options.fromHandoffWorker !== true) {
+      const existingHandoff = inspectSyncHandoff(configDir, { isPidAlive: checkPidAlive })
+      if (existingHandoff.state === "active" && existingHandoff.handoff.pid !== process.pid) {
+        const msg =
+          `A detached oc-sync handoff is already ${existingHandoff.handoff.status} ` +
+          `(pid ${existingHandoff.handoff.pid}, state: ${existingHandoff.path}, log: ${existingHandoff.handoff.logPath}).`
+        steps.push({ name: "handoff", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push(
+          `Wait for pid ${existingHandoff.handoff.pid} to finish or inspect ${existingHandoff.handoff.logPath} before re-running oc-sync apply.`,
+        )
+        return failResult(EXIT_ERROR, previousState)
+      }
+    }
+
+    policyGateNeeded = couldPoliciesNewlyDenyProvider(previousConfigText, compiled.config, manifest.platform)
+    const callerSessionId = readEnvVar(hostEnv, "OPENCODE_SESSION_ID", manifest.platform)?.trim()
+    const shouldPreProbe = policyGateNeeded || (restartRequested && !hotOnly && callerSessionId !== undefined)
+
+    if (shouldPreProbe) {
+      const preServiceStatus = await runProbeService({
+        stateDir: xdgPaths.state,
+        checkoutDir,
+        configDir,
+        ...(policyGateNeeded ? { includeBusySessionModels: true } : {}),
+      })
+      const callerInBusySessions =
+        callerSessionId !== undefined &&
+        preServiceStatus.state === "running" &&
+        preServiceStatus.busySessions.includes(callerSessionId)
+
+      if (policyGateNeeded && preServiceStatus.state === "unreachable") {
+        const msg =
+          `Refusing to write provider policy changes before live service status can be verified: ` +
+          `OpenCode service is unreachable (${redactDiagnosticText(preServiceStatus.reason)}).`
+        steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push(
+          "Verify the OpenCode service is healthy or stopped (inspect opencode.log), then re-run `oc-sync apply`.",
+        )
+        return failResult(EXIT_ERROR, previousState)
+      }
+
+      const policyAffected =
+        policyGateNeeded && preServiceStatus.state === "running"
+          ? evaluateBusySessionsAgainstPolicies(preServiceStatus, compiled.config, manifest.platform)
+          : []
+
+      let preNeedsService = false
+      let preNeedsDesktop = false
+      const preActivationReasons: string[] = []
+      if (restartRequested && !hotOnly && callerInBusySessions) {
+        const preExistingConfigHash = isRegularFile(liveConfigPath) ? sha256SafeFile(liveConfigPath, configDir) : null
+        const preConfigWillChange = preExistingConfigHash !== compiledConfigHash || legacyJsonStat !== undefined
+        const preServicePackChanged =
+          preConfigWillChange && servicePackConfigChanged(previousConfigText, compiled, previousState, site, checkoutDir)
+        const preLegacyMigrated =
+          preConfigWillChange && legacyPluginUrlsMigrated(previousConfigText, compiled, splitPluginPaths, basePluginPaths)
+
+        let preHelpersWillChange = false
+        if (requiredHelperIds.length > 0) {
+          try {
+            const helperPreCheck = await runCheckHelpers({
+              checkoutDir,
+              ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+              ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
+              platform: manifest.platform,
+              arch: manifest.arch,
+              surface: manifest.surface,
+              ids: requiredHelperIds,
+            })
+            preHelpersWillChange = helperPreCheck.helpers.some(
+              (entry) => entry.status !== "up-to-date" && entry.status !== "not-applicable",
+            )
+          } catch (error) {
+            if (dryRun && !existsSync(nodeModulesPath) && isModuleNotFoundError(error)) {
+              preHelpersWillChange = true
+            }
+          }
+        }
+
+        const prevPendingPre = previousState?.pendingRestart ?? null
+        const prevNeedsServicePre =
+          prevPendingPre?.level === "service" || prevPendingPre?.level === "service+desktop"
+        const prevNeedsDesktopPre =
+          prevPendingPre?.level === "desktop" || prevPendingPre?.level === "service+desktop"
+
+        let preDesktopWillChange = false
+        const prevDesktopArtifactPre = (previousState?.managedArtifacts ?? []).find(
+          (artifact) => artifact.kind === "desktop-override" && artifact.id === "context-gauge",
+        )
+        if (compiled.requiredDesktopOverrides.includes("context-gauge")) {
+          const preOverrideSourceDir =
+            site.pluginPaths !== undefined && Object.hasOwn(site.pluginPaths, "context-gauge")
+              ? join(pluginDir(checkoutDir, "context-gauge", undefined, extendPluginPaths(site.pluginPaths)), "gui")
+              : join(pluginDir(toolkitDir, "context-gauge"), "gui")
+          const preOverrideTarget = resolve(defaultOverrideTarget(manifest.platform, hostEnv, manifest.homeDir))
+          try {
+            const preDiff = runDiffDesktopOverride(preOverrideSourceDir, preOverrideTarget, {
+              legacyMarkers: site.legacyOwners?.contextGaugeMarkers,
+            })
+            preDesktopWillChange = !preDiff.installed
+          } catch {
+            preDesktopWillChange = true
+          }
+        } else if (prevDesktopArtifactPre !== undefined) {
+          preDesktopWillChange = true
+        }
+
+        preNeedsService =
+          prevNeedsServicePre ||
+          npmChanged ||
+          patchesChanged ||
+          preHelpersWillChange ||
+          preServicePackChanged ||
+          preLegacyMigrated
+        preNeedsDesktop = prevNeedsDesktopPre || preDesktopWillChange
+
+        const rawReasons: string[] = []
+        if (npmChanged) rawReasons.push("Dependencies were updated via npm install.")
+        if (patchesChanged) rawReasons.push(`${patches.label} patches were applied.`)
+        if (preHelpersWillChange) rawReasons.push("Native helpers require rebuild.")
+        if (preServicePackChanged) rawReasons.push("A service-level pack configuration changed.")
+        if (preLegacyMigrated) rawReasons.push("Plugin URLs migrated from plugins/v2/* to workspace packages/*.")
+        if (prevNeedsServicePre && prevPendingPre !== null) {
+          const merged = mergeRestartReasons([prevPendingPre.reason], { stripBusyDeferred: true })
+          if (merged.length > 0) rawReasons.push(merged)
+        }
+        if (preDesktopWillChange) {
+          rawReasons.push("Desktop override changed (restart Desktop and approve the one-time override trust prompt).")
+        }
+        if (prevNeedsDesktopPre && prevPendingPre !== null) {
+          const merged = mergeRestartReasons([prevPendingPre.reason], { stripBusyDeferred: true })
+          if (merged.length > 0) rawReasons.push(merged)
+        }
+        for (const reason of rawReasons) {
+          if (reason.trim().length > 0 && !preActivationReasons.includes(reason)) {
+            preActivationReasons.push(reason)
+          }
+        }
+      }
+
+      const shouldScheduleHandoff =
+        restartRequested &&
+        !hotOnly &&
+        callerInBusySessions &&
+        (policyAffected.length > 0 || preNeedsService)
+
+      if (shouldScheduleHandoff && callerSessionId !== undefined) {
+        const plannedActivation: ActivationLevel =
+          preNeedsService && preNeedsDesktop
+            ? "service+desktop"
+            : preNeedsService
+              ? "service"
+              : preNeedsDesktop
+                ? "desktop"
+                : "reload"
+        const handoffReason =
+          policyAffected.length > 0
+            ? `provider policy changes affect active session(s): ${summarizeAffectedBusySessions(policyAffected)}`
+            : "service restart is required while caller chat session is active"
+        const handoffRequiredActivation: HandoffRequiredActivation = {
+          service: preNeedsService,
+          desktop: preNeedsDesktop,
+          reasons: preActivationReasons,
+        }
+
+        if (dryRun) {
+          steps.push({
+            name: "handoff",
+            status: "planned",
+            detail: `Would schedule a detached idle-wait handoff worker leaving live configuration and managed artifacts (opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, overrides) unchanged until all active sessions are idle (${handoffReason}).`,
+          })
+          steps.push({
+            name: "activation",
+            status: "planned",
+            detail: `Would activate changes (${plannedActivation}) via detached idle-wait handoff once all sessions are idle.`,
+          })
+          guidance.push(
+            "Run `oc-sync apply --restart` (without `--dry-run`) to schedule the detached idle-wait handoff, then end the turn so it can apply and restart once idle.",
+          )
+          return {
+            ok: true,
+            exitCode: EXIT_OK,
+            dryRun: true,
+            activation: plannedActivation,
+            pendingRestart: previousState?.pendingRestart ?? null,
+            backups,
+            steps,
+            errors,
+            guidance,
+            newOptionalPacks,
+            state: previousState,
+            handoffScheduled: false,
+          }
+        }
+
+        const scheduled = await runScheduleHandoff({
+          checkoutDir,
+          configDir,
+          stateDir: xdgPaths.state,
+          hostHomeDir,
+          ...(options.binDir !== undefined ? { binDir: resolve(options.binDir) } : {}),
+          skipModelCheck,
+          triggerSessionId: callerSessionId,
+          requiredActivation: handoffRequiredActivation,
+          env: hostEnv,
+          ...(options.workerEntrypoint !== undefined ? { workerEntrypoint: options.workerEntrypoint } : {}),
+          isPidAlive: checkPidAlive,
+        })
+        if (!scheduled.ok) {
+          steps.push({ name: "handoff", status: "failed", detail: scheduled.error })
+          errors.push(scheduled.error)
+          return failResult(EXIT_ERROR, previousState)
+        }
+
+        const { providers, models } = collectConfiguredModelsAndProviders(
+          compiled,
+          site,
+          checkoutDir,
+          manifest.platform,
+        )
+        const prepNotes: string[] = []
+        if (migration.status === "migrated") prepNotes.push("manifest migration")
+        if (npmChanged) prepNotes.push("checkout dependencies")
+        if (patchesChanged) prepNotes.push(`${patches.label} patches`)
+        const prepSuffix =
+          prepNotes.length > 0 ? ` (earlier ${prepNotes.join(" and ")} preparation already ran)` : ""
+        steps.push({
+          name: "handoff",
+          status: "changed",
+          detail:
+            `Scheduled detached idle-wait handoff worker (pid ${scheduled.handoff.pid}, state: ${scheduled.statePath}, log: ${scheduled.handoff.logPath}); ` +
+            `live configuration and managed artifacts (opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, overrides) were left unchanged${prepSuffix} (${handoffReason}).`,
+        })
+        guidance.push(
+          ...buildHandoffClosingGuidance({
+            statePath: scheduled.statePath,
+            logPath: scheduled.handoff.logPath,
+            needsDesktop: preNeedsDesktop,
+            providers,
+            models,
+          }),
+        )
+        return {
+          ok: true,
+          exitCode: EXIT_OK,
+          dryRun: false,
+          activation: plannedActivation,
+          pendingRestart: previousState?.pendingRestart ?? null,
+          backups,
+          steps,
+          errors,
+          guidance,
+          newOptionalPacks,
+          state: previousState,
+          handoffScheduled: true,
+          handoff: scheduled.handoff,
+        }
+      }
+
+      if (policyGateNeeded && policyAffected.length > 0) {
+        const affectedSummary = summarizeAffectedBusySessions(policyAffected)
+        const prepNotes: string[] = []
+        if (migration.status === "migrated") prepNotes.push("manifest migration")
+        if (npmChanged) prepNotes.push("checkout dependencies")
+        if (patchesChanged) prepNotes.push(`${patches.label} patches`)
+        const prepNote =
+          prepNotes.length > 0 ? ` Earlier ${prepNotes.join(" and ")} preparation may already have run.` : ""
+        const msg =
+          `Refusing to write provider policy changes while active session(s) would lose provider access: ${affectedSummary}. ` +
+          `Live configuration and managed artifacts (opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, overrides) were not modified.${prepNote}`
+        steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+        errors.push(msg)
+        if (callerInBusySessions) {
+          guidance.push(
+            "Run `oc-sync apply --restart` to schedule a detached idle-wait handoff, or run `oc-sync apply` from an external terminal once all sessions are idle.",
+          )
+        } else {
+          guidance.push(
+            "Wait for the affected session(s) to become idle and run `oc-sync apply` from an external terminal, or run `oc-sync apply --restart` from inside the active chat to schedule a detached idle-wait handoff.",
+          )
+        }
+        return failResult(EXIT_ERROR, previousState)
+      }
+
+      if (policyGateNeeded) {
+        steps.push({
+          name: "provider-policy-gate",
+          status: "ok",
+          detail:
+            preServiceStatus.state === "running"
+              ? preServiceStatus.busySessions.length === 0
+                ? "Provider policy gate passed (0 busy sessions)."
+                : `Provider policy gate passed (${preServiceStatus.busySessions.length} busy session(s) use allowed providers).`
+              : "Provider policy gate passed (OpenCode service is not running).",
+        })
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 4e: Native helpers (checkout-only build) + pre-write policy re-check
+    //          Runs BEFORE Step 5 backups and Step 6b-6f live mutations so a
+    //          late mid-apply policy refusal leaves opencode.jsonc, AGENTS.md,
+    //          sync-state.json, backups, shims, skills, and overrides untouched.
+    // -------------------------------------------------------------------------
+    if (requiredHelperIds.length === 0) {
+      steps.push({ name: "native-helpers", status: "skipped", detail: "No native helpers required for this host." })
+    } else {
+      let helperCheckPlanned = false
+      let checkRes: Awaited<ReturnType<typeof checkNativeHelpers>> | null = null
+      try {
+        checkRes = await runCheckHelpers({
+          checkoutDir,
+          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+          ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
+          platform: manifest.platform,
+          arch: manifest.arch,
+          surface: manifest.surface,
+          ids: requiredHelperIds,
+        })
+      } catch (error) {
+        if (dryRun && !existsSync(nodeModulesPath) && isModuleNotFoundError(error)) {
+          helperCheckPlanned = true
+          helpersChanged = true
+          steps.push({
+            name: "native-helpers",
+            status: "planned",
+            detail: "Would check/build native helpers after npm install.",
+          })
+        } else {
+          const msg = `Failed to check native helper(s): ${messageOf(error)}`
+          steps.push({ name: "native-helpers", status: "failed", detail: msg })
+          errors.push(msg)
+          return failWithPartialState(EXIT_ERROR)
+        }
+      }
+
+      if (!helperCheckPlanned && checkRes !== null) {
+        const staleIds: NativeHelperId[] = []
+        for (const entry of checkRes.helpers) {
+          if (entry.status === "up-to-date") {
+            const digest = entry.binarySha256 ?? entry.sourceSha256
+            if (digest !== null) helperHashes[entry.id] = digest
+          } else if (entry.status !== "not-applicable") {
+            staleIds.push(entry.id)
+          }
+        }
+        if (staleIds.length === 0) {
+          steps.push({ name: "native-helpers", status: "ok", detail: "All required native helpers are up to date." })
+        } else if (dryRun) {
+          helpersChanged = true
+          steps.push({
+            name: "native-helpers",
+            status: "planned",
+            detail: `Would build native helper(s): ${staleIds.join(", ")}.`,
+          })
+        } else {
+          const built = await runBuildHelpers({
+            checkoutDir,
+            ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
+            ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
+            platform: manifest.platform,
+            arch: manifest.arch,
+            surface: manifest.surface,
+            ids: staleIds,
+          })
+          for (const entry of built.helpers) {
+            const digest = entry.binarySha256 ?? entry.sourceSha256
+            if (digest !== null) helperHashes[entry.id] = digest
+            if (entry.built) helpersChanged = true
+          }
+          if (!built.ok) {
+            const failedDetails = built.helpers
+              .filter((h) => h.status !== "up-to-date" && h.status !== "not-applicable")
+              .map((h) => `${h.id}: ${h.detail}`)
+            const msg = `Failed to build native helper(s): ${failedDetails.join("; ")}`
+            steps.push({ name: "native-helpers", status: "failed", detail: msg })
+            errors.push(msg)
+            return failWithPartialState(EXIT_ERROR)
+          }
+          steps.push({
+            name: "native-helpers",
+            status: helpersChanged ? "changed" : "ok",
+            detail: helpersChanged
+              ? `Built native helper(s): ${built.helpers.filter((h) => h.built).map((h) => h.id).join(", ")}.`
+              : "All required native helpers are up to date.",
+          })
+        }
+      }
+    }
+
+    const preWriteConfigHash = isRegularFile(liveConfigPath) ? sha256SafeFile(liveConfigPath, configDir) : null
+    const preWriteNeedsConfigSwap = preWriteConfigHash !== compiledConfigHash || legacyJsonStat !== undefined
+    if (policyGateNeeded && !dryRun && preWriteNeedsConfigSwap) {
+      const recheckService = await runProbeService({
+        stateDir: xdgPaths.state,
+        checkoutDir,
+        configDir,
+        includeBusySessionModels: true,
+      })
+      if (recheckService.state === "unreachable") {
+        const msg =
+          `Refusing to write ${liveConfigPath}: OpenCode service became unreachable before live writes ` +
+          `(${redactDiagnosticText(recheckService.reason)}). ` +
+          `Live configuration and managed artifacts (opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, overrides) were not modified.`
+        steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+        errors.push(msg)
+        guidance.push("Verify the OpenCode service is healthy or stopped, then re-run `oc-sync apply`.")
+        return failResult(EXIT_ERROR, previousState)
+      }
+      if (recheckService.state === "running") {
+        const recheckAffected = evaluateBusySessionsAgainstPolicies(
+          recheckService,
+          compiled.config,
+          manifest.platform,
+        )
+        if (recheckAffected.length > 0) {
+          const msg =
+            `Refusing to write ${liveConfigPath}: active session(s) started mid-apply using a denied or unreadable provider ` +
+            `(${summarizeAffectedBusySessions(recheckAffected)}). ` +
+            `Live configuration and managed artifacts (opencode.jsonc, AGENTS.md, sync-state.json, shims, skills, overrides) were not modified.`
+          steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+          errors.push(msg)
+          guidance.push(
+            "Wait for the affected session(s) to become idle and re-run `oc-sync apply`, or run `oc-sync apply --restart` from inside the active chat to schedule a detached idle-wait handoff.",
+          )
+          return failResult(EXIT_ERROR, previousState)
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Automatic private pre-cutover backups (safe symlink inspection)
+    // -------------------------------------------------------------------------
     const backupDir = join(configDir, "backups", "pre-cutover")
 
     const legacyMigrationWillOccur =
@@ -2596,93 +3331,6 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
         removeContextGauge: runRemoveDesktopOverride,
         diffDesktopOverride: runDiffDesktopOverride,
       },
-    }
-
-    // 6a. Native helpers
-    if (requiredHelperIds.length === 0) {
-      steps.push({ name: "native-helpers", status: "skipped", detail: "No native helpers required for this host." })
-    } else {
-      let helperCheckPlanned = false
-      let checkRes: Awaited<ReturnType<typeof checkNativeHelpers>> | null = null
-      try {
-        checkRes = await runCheckHelpers({
-          checkoutDir,
-          ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
-          ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
-          platform: manifest.platform,
-          arch: manifest.arch,
-          surface: manifest.surface,
-          ids: requiredHelperIds,
-        })
-      } catch (error) {
-        if (dryRun && !existsSync(nodeModulesPath) && isModuleNotFoundError(error)) {
-          helperCheckPlanned = true
-          helpersChanged = true
-          steps.push({
-            name: "native-helpers",
-            status: "planned",
-            detail: "Would check/build native helpers after npm install.",
-          })
-        } else {
-          const msg = `Failed to check native helper(s): ${messageOf(error)}`
-          steps.push({ name: "native-helpers", status: "failed", detail: msg })
-          errors.push(msg)
-          return failWithPartialState(EXIT_ERROR)
-        }
-      }
-
-      if (!helperCheckPlanned && checkRes !== null) {
-        const staleIds: NativeHelperId[] = []
-        for (const entry of checkRes.helpers) {
-          if (entry.status === "up-to-date") {
-            const digest = entry.binarySha256 ?? entry.sourceSha256
-            if (digest !== null) helperHashes[entry.id] = digest
-          } else if (entry.status !== "not-applicable") {
-            staleIds.push(entry.id)
-          }
-        }
-        if (staleIds.length === 0) {
-          steps.push({ name: "native-helpers", status: "ok", detail: "All required native helpers are up to date." })
-        } else if (dryRun) {
-          helpersChanged = true
-          steps.push({
-            name: "native-helpers",
-            status: "planned",
-            detail: `Would build native helper(s): ${staleIds.join(", ")}.`,
-          })
-        } else {
-          const built = await runBuildHelpers({
-            checkoutDir,
-            ...(toolkitDir !== checkoutDir ? { toolkitDir } : {}),
-            ...(site.pageNotifier !== undefined ? { pageNotifier: site.pageNotifier } : {}),
-            platform: manifest.platform,
-            arch: manifest.arch,
-            surface: manifest.surface,
-            ids: staleIds,
-          })
-          for (const entry of built.helpers) {
-            const digest = entry.binarySha256 ?? entry.sourceSha256
-            if (digest !== null) helperHashes[entry.id] = digest
-            if (entry.built) helpersChanged = true
-          }
-          if (!built.ok) {
-            const failedDetails = built.helpers
-              .filter((h) => h.status !== "up-to-date" && h.status !== "not-applicable")
-              .map((h) => `${h.id}: ${h.detail}`)
-            const msg = `Failed to build native helper(s): ${failedDetails.join("; ")}`
-            steps.push({ name: "native-helpers", status: "failed", detail: msg })
-            errors.push(msg)
-            return failWithPartialState(EXIT_ERROR)
-          }
-          steps.push({
-            name: "native-helpers",
-            status: helpersChanged ? "changed" : "ok",
-            detail: helpersChanged
-              ? `Built native helper(s): ${built.helpers.filter((h) => h.built).map((h) => h.id).join(", ")}.`
-              : "All required native helpers are up to date.",
-          })
-        }
-      }
     }
 
     // 6b. CLI shims (always includes oc-sync; reconciles removed shims via shared removeManagedArtifact)
@@ -3160,6 +3808,54 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           return failWithPartialState(EXIT_ERROR)
         }
       }
+      // Immediate pre-swap provider policy re-check right before swapping opencode.jsonc
+      // (closes the window between Step 4e and Step 6e if a denied-provider session starts during Steps 5-6d).
+      if (policyGateNeeded) {
+        const preSwapService = await runProbeService({
+          stateDir: xdgPaths.state,
+          checkoutDir,
+          configDir,
+          includeBusySessionModels: true,
+        })
+        const earlierManagedArtifactsMutated = mutatedArtifacts || desktopOverrideChanged
+        const earlierArtifactsNote = earlierManagedArtifactsMutated
+          ? " Earlier managed artifacts (shims, skills, or Desktop overrides) were already reconciled and recorded in sync-state.json."
+          : " Earlier managed artifacts were not modified."
+
+        if (preSwapService.state === "unreachable") {
+          const msg =
+            `Refusing to swap ${liveConfigPath}: OpenCode service became unreachable immediately before config swap ` +
+            `(${redactDiagnosticText(preSwapService.reason)}). ` +
+            `${liveConfigPath} was left unchanged.${earlierArtifactsNote}`
+          steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+          errors.push(msg)
+          guidance.push("Verify the OpenCode service is healthy or stopped, then re-run `oc-sync apply`.")
+          return earlierManagedArtifactsMutated
+            ? failWithPartialState(EXIT_ERROR)
+            : failResult(EXIT_ERROR, previousState)
+        }
+        if (preSwapService.state === "running") {
+          const preSwapAffected = evaluateBusySessionsAgainstPolicies(
+            preSwapService,
+            compiled.config,
+            manifest.platform,
+          )
+          if (preSwapAffected.length > 0) {
+            const msg =
+              `Refusing to swap ${liveConfigPath}: active session(s) started before config swap using a denied or unreadable provider ` +
+              `(${summarizeAffectedBusySessions(preSwapAffected)}). ` +
+              `${liveConfigPath} was left unchanged.${earlierArtifactsNote}`
+            steps.push({ name: "provider-policy-gate", status: "failed", detail: msg })
+            errors.push(msg)
+            guidance.push(
+              "Wait for the affected session(s) to become idle and re-run `oc-sync apply`, or run `oc-sync apply --restart` from inside the active chat to schedule a detached idle-wait handoff.",
+            )
+            return earlierManagedArtifactsMutated
+              ? failWithPartialState(EXIT_ERROR)
+              : failResult(EXIT_ERROR, previousState)
+          }
+        }
+      }
       if (needsConfigWrite) {
         try {
           renameWithRetrySync(stagedConfigPath, liveConfigPath)
@@ -3306,9 +4002,18 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   const legacyPluginLayoutMigrated =
     configChanged && legacyPluginUrlsMigrated(previousConfigText, compiled, splitPluginPaths, basePluginPaths)
 
-  const currentNeedsDesktop = desktopOverrideChanged
+  const inheritedNeedsService = options.requiredActivation?.service === true
+  const inheritedNeedsDesktop = options.requiredActivation?.desktop === true
+  const inheritedReasons = options.requiredActivation?.reasons ?? []
+
+  const currentNeedsDesktop = desktopOverrideChanged || inheritedNeedsDesktop
   const currentNeedsService =
-    npmChanged || patchesChanged || helpersChanged || servicePackChanged || legacyPluginLayoutMigrated
+    npmChanged ||
+    patchesChanged ||
+    helpersChanged ||
+    servicePackChanged ||
+    legacyPluginLayoutMigrated ||
+    inheritedNeedsService
   const currentNeedsReload = configChanged || instructionsChanged || skillsChanged
 
   const prevPending = previousState?.pendingRestart ?? null
@@ -3335,7 +4040,6 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
   }
 
   let pendingRestart: PendingRestart | null = prevPending
-  const xdgPaths = machinePaths(manifest)
   const serviceRestartEnv = buildServiceEnv(hostEnv, {
     configHome: dirname(xdgPaths.config),
     dataHome: dirname(xdgPaths.data),
@@ -3343,11 +4047,14 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     cacheHome: dirname(xdgPaths.cache),
   })
 
-  const desktopReason = currentNeedsDesktop
+  const inheritedReasonSummary = mergeRestartReasons(inheritedReasons, { stripBusyDeferred: true })
+  const desktopReason = desktopOverrideChanged
     ? "Desktop override changed (restart Desktop and approve the one-time override trust prompt)."
-    : prevNeedsDesktop && prevPending !== null
-      ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
-      : "Desktop restart required."
+    : inheritedNeedsDesktop && inheritedReasonSummary.length > 0
+      ? inheritedReasonSummary
+      : prevNeedsDesktop && prevPending !== null
+        ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
+        : "Desktop restart required."
   const serviceReason = npmChanged
     ? "Dependencies were updated via npm install."
     : patchesChanged
@@ -3358,9 +4065,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           ? "A service-level pack configuration changed."
           : legacyPluginLayoutMigrated
             ? "Plugin URLs migrated from plugins/v2/* to workspace packages/*."
-            : prevNeedsService && prevPending !== null
-              ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
-              : "Pending service restart required."
+            : inheritedNeedsService && inheritedReasonSummary.length > 0
+              ? inheritedReasonSummary
+              : prevNeedsService && prevPending !== null
+                ? mergeRestartReasons([prevPending.reason], { stripBusyDeferred: true })
+                : "Pending service restart required."
 
   if (shouldAttemptRestartFlow) {
     const combinedLevel: "service" | "desktop" | "service+desktop" =
@@ -3396,6 +4105,11 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
       })
       const busySessions = serviceStatus.state === "running" ? serviceStatus.busySessions : []
 
+      const desktopFollowup =
+        combinedLevel === "service+desktop"
+          ? ", then quit and reopen OpenCode Desktop (and approve any one-time override trust prompt)"
+          : ""
+
       if (serviceStatus.state === "unreachable") {
         pendingRestart = {
           level: combinedLevel,
@@ -3406,7 +4120,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           command: combinedCommand,
           busySessions: [],
         }
-        guidance.push(`Service is unreachable: verify logs, then run \`${combinedCommand}\`.`)
+        guidance.push(`Service is unreachable: verify logs, then run \`${combinedCommand}\`${desktopFollowup}.`)
         if (restartRequested && !hotOnly && !dryRun) {
           const msg = "Refusing to restart: OpenCode service appears alive but its HTTP endpoint is unreachable."
           steps.push({ name: "activation", status: "failed", detail: msg })
@@ -3444,14 +4158,14 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           command: combinedCommand,
           busySessions,
         }
-        guidance.push(`Restart required (${combinedLevel}): run \`${combinedCommand}\` when idle.`)
+        guidance.push(`Restart required (${combinedLevel}): run \`${combinedCommand}\` when idle${desktopFollowup}.`)
         steps.push({
           name: "activation",
           status: dryRun ? "planned" : "ok",
           detail:
             busySessions.length > 0
               ? `Deferred restart (${busySessions.length} busy session(s)); recorded pendingRestart (${combinedLevel}).`
-              : `Recorded pendingRestart (${combinedLevel}); run \`${combinedCommand}\` to activate.`,
+              : `Recorded pendingRestart (${combinedLevel}); run \`${combinedCommand}\` to activate${desktopFollowup}.`,
         })
       } else if (dryRun) {
         steps.push({
@@ -3476,7 +4190,7 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
           }
           steps.push({ name: "activation", status: "failed", detail: restarted.detail })
           errors.push(restarted.detail)
-          guidance.push(`Run \`${combinedCommand}\` manually.`)
+          guidance.push(`Run \`${combinedCommand}\` manually${desktopFollowup}.`)
           const failedState = buildSyncState(pendingRestart)
           writeSyncState(configDir, failedState)
           return failResult(EXIT_ERROR, failedState, pendingRestart, activation)
@@ -3552,6 +4266,18 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     if (previousState === null || !isDeepStrictEqual(previousState, nextState)) {
       writeSyncState(configDir, nextState)
     }
+    // Clear superseded terminal or stale handoff records once a direct apply succeeds.
+    if (options.fromHandoffWorker !== true) {
+      const handoff = inspectSyncHandoff(configDir, { isPidAlive: checkPidAlive })
+      if (
+        handoff.state === "applied" ||
+        handoff.state === "failed" ||
+        handoff.state === "expired" ||
+        handoff.state === "stale"
+      ) {
+        removeSyncHandoff(configDir, { isPidAlive: checkPidAlive })
+      }
+    }
   }
 
   return {
@@ -3566,5 +4292,6 @@ export async function applyMachine(options: ApplyOptions): Promise<ApplyResult> 
     guidance,
     newOptionalPacks,
     state: dryRun ? previousState : nextState,
+    handoffScheduled: false,
   }
 }

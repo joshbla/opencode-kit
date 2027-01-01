@@ -297,7 +297,7 @@ test("the live service is asked directly and anything unclear is unreachable", a
   const registration = { id: "x", version: "2.7.0", url: "http://127.0.0.1:4096", pid: 42, password: "hunter2" }
   const calls: { url: string; headers: Record<string, string> }[] = []
   const answers: Record<string, () => Response> = {
-    "/api/session/active": () => Response.json({ data: { ses_b: { type: "running" }, ses_a: {}, ses_idle: null } }),
+    "/api/session/active": () => Response.json({ data: { ses_b: { type: "running" }, ses_a: true, ses_idle: null, ses_stopped: { type: "idle" } } }),
     "/api/plugin": () => Response.json({ data: [{ id: "one" }] }),
   }
   const probe = (extra = {}) => probeLiveService({
@@ -315,7 +315,13 @@ test("the live service is asked directly and anything unclear is unreachable", a
   answers["/api/plugin"] = () => new Response("no", { status: 500 })
   const partial = await probe({ includePlugins: true })
   assert.ok(partial.state === "running" && partial.plugins === null && partial.pluginsError?.includes("500"))
-  for (const answer of [() => new Response("no", { status: 401 }), () => Response.json({}), () => { throw new Error("refused") }]) {
+  for (const answer of [
+    () => new Response("no", { status: 401 }),
+    () => Response.json({}),
+    () => Response.json({ data: { ses_bad: {} } }),
+    () => Response.json({ data: { ses_bad: { type: "unknown" } } }),
+    () => { throw new Error("refused") },
+  ]) {
     answers["/api/session/active"] = answer
     assert.equal((await probe()).state, "unreachable")
   }
