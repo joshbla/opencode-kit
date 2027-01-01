@@ -16,6 +16,7 @@ Each active OpenCode chat owns one `agy` process, one ACP session, and one loopb
 | Module | Responsibility |
 | --- | --- |
 | `plugin.ts` | OpenCode provider registration, hooks, inbox events, permissions, question forms, and session lookup |
+| `account-watch.ts` | Watches Antigravity unified auth signals, probes `agy login --status` on change, and notifies on confirmed account switches or sign-out |
 | `provider-package.ts` | In-process model package bridging OpenCode model requests to the registered plugin instance |
 | `chat.ts` | `LeadChat`: active ACP turn loop, parked tool calls, receipts, steering, Stop, and quiet finishes |
 | `inbox.ts` | Buffers admitted chat inputs before a step opens |
@@ -73,6 +74,8 @@ When orchestration's explicit lead-reporting policy filters a routine sub-lead p
 
 `idleMs` and `maxProcesses` are required options on `createGeminiLeadPlugin`. The default export (`PRODUCTION_PROCESS_POLICY` in `index.ts`) retires idle `agy` processes after 15 minutes and enforces a soft cap of 12 concurrent processes (evicting least-recently-idle safe chats while never evicting busy turns).
 
+When `createAccountMonitor` is configured (wired by default in `index.ts`), `account-watch.ts` watches Antigravity's unified sign-in signal files and probes `agy login --status` when their metadata (or Desktop's non-secret `credential-user-scope` token) changes. Same-account OAuth token refreshes leave live processes untouched. On a confirmed account switch or sign-out, idle `agy` processes pinned to the previous account retire immediately instead of waiting for `idleMs`; busy turns finish cleanly and retire as soon as they go idle. A pre-step check also retires any stale idle process if a turn begins before a filesystem watcher event fires.
+
 ## Trust and isolation
 
 - **Restricted custom agent:** Launches pass `--add-dir <profile> --agent opencode-gemini-lead` using a per-chat ephemeral profile folder under `<XDG_DATA_HOME>/opencode/gemini-lead/launches/<random>/`. Built-ins are limited to `run_command`, `ask_question`, and `update_steps` (`inheritMcp: true`, `inheritCustomizations: false`), omitting file reading/editing/search and untracked delegation, workflow, swarm, scheduling, and browser tools.
@@ -117,9 +120,10 @@ Each step emits an initial `step-start` event so OpenCode captures its git works
 
 ## History, recovery and compaction
 
-Each chat persists a `SessionRecord` in `ctx.storage` tracking its ACP session ID, MCP server name, profile folder, checkpoints (`messageId`), handled history IDs, turn status, stops, pending receipts, and `unheard` cut-off tool results:
+Each chat persists a `SessionRecord` in `ctx.storage` tracking its ACP session ID, owning Antigravity account, MCP server name, profile folder, checkpoints (`messageId`), handled history IDs, turn status, stops, pending receipts, and `unheard` cut-off tool results:
 
 - **Idle restart / retirement:** Reopens the saved ACP session with `session/resume` and delivers only new input.
+- **Account switch:** Continuing a chat (or opening an OpenCode fork) under a different signed-in Antigravity account skips `session/resume` and `session/fork` on the previous account's ACP session, opens a fresh ACP session under the new account seeded once with a `<conversation-checkpoint>` replay of OpenCode's history, updates `SessionRecord.account`, and records a collapsed non-waking notice in the conversation.
 - **Mid-turn restart / fork / rewind:** Forks back to the deepest guaranteed-settled `messageId` via `session/fork` (or falls back to a fresh session seeded once with a `<conversation-checkpoint>` if `agy` refuses) and bridges only post-boundary turns.
 - **Directory move:** Retires the previous process and resumes in the new directory.
 - **Model switching:** Switching away from `gemini-lead` replaces recorded `antigravity_*` calls with concise text records via `foreign-history.ts` so OpenAI, Anthropic, and Gemini API adapters accept the history cleanly.

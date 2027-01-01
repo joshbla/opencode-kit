@@ -1,3 +1,4 @@
+import { createAntigravityAccountMonitor } from "./account-watch.ts"
 import { productionLaunch } from "./lead-agent.ts"
 import { createGeminiLeadPlugin, type ProcessLifetimePolicy } from "./plugin.ts"
 
@@ -11,4 +12,5 @@ export const PRODUCTION_PROCESS_POLICY: ProcessLifetimePolicy = {
 export default createGeminiLeadPlugin({
   ...PRODUCTION_PROCESS_POLICY,
   launch: (directory, profile) => productionLaunch(directory, { profile }),
+  createAccountMonitor: () => createAntigravityAccountMonitor(),
 })

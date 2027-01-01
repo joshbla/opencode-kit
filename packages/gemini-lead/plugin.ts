@@ -16,6 +16,7 @@ import {
 } from "@opencode-kit/core/capabilities"
 import { attachNoticeStorage, forgetNoticeSession } from "@opencode-kit/core/messages"
 import { ANTIGRAVITY_WINDOW, GEMINI_LEAD_MODEL, GEMINI_LEAD_PROVIDER } from "@opencode-kit/core/provider-capabilities"
+import type { AccountState } from "./account-watch.ts"
 import { LeadChat, type OpenMode, type Step } from "./chat.ts"
 import { draining, drainingFor, loaded, unconfirmedExits, type DrainingInstance } from "./draining.ts"
 import { readableElsewhere } from "./foreign-history.ts"
@@ -88,6 +89,7 @@ export function createGeminiLeadPlugin({
   steerReadMs,
   successorMs = SUCCESSOR_MS,
   generateModel,
+  createAccountMonitor,
 }: GeminiLeadOptions): Plugin.Plugin {
   if (typeof idleMs !== "number" || !(idleMs > 0) || Number.isNaN(idleMs)) throw new Error("Gemini lead idleMs must be a positive number or Infinity")
   if (typeof maxProcesses !== "number" || (maxProcesses !== Infinity && !Number.isInteger(maxProcesses)) || maxProcesses < 1) throw new Error("Gemini lead maxProcesses must be a positive integer or Infinity")
@@ -97,11 +99,15 @@ export function createGeminiLeadPlugin({
     const lifetime = new AbortController()
     const records = new SessionRecords(ctx.storage)
     const detachNotices = attachNoticeStorage(ctx.storage)
+    const monitor = createAccountMonitor === undefined ? undefined : createAccountMonitor()
+    let activeAccount: AccountState | undefined
     /** `saving` keeps the writes of one record in order. */
     interface Lead {
       chat: LeadChat
       reader: InputReader
       own: Set<string>
+      /** Antigravity account email active when this live process opened, if known. */
+      account?: string
       record?: SessionRecord
       persistedRecord?: SessionRecord
       saving: Promise<void>
@@ -230,7 +236,11 @@ export function createGeminiLeadPlugin({
     const save = (lead: Lead, sessionID: string, state: SessionRecord): Promise<void> => {
       if (deletedSessions.has(sessionID)) return Promise.resolve()
       const { identity } = lead.chat
-      const next: SessionRecord = { ...state, ...(identity === undefined ? {} : { identity }) }
+      const next: SessionRecord = {
+        ...state,
+        ...(identity === undefined ? {} : { identity }),
+        ...(lead.account === undefined ? {} : { account: lead.account }),
+      }
       lead.record = next
       const write = lead.saving.then(async () => {
         if (deletedSessions.has(sessionID)) return
@@ -244,6 +254,10 @@ export function createGeminiLeadPlugin({
     }
 
     const hasRunningReceipt = (lead: Lead) => lead.chat.receiptedCalls.length > 0 && !lead.receiptsStopped
+
+    const isAccountStale = (lead: Lead): boolean =>
+      activeAccount?.kind === "signed-out"
+      || (activeAccount?.kind === "signed-in" && lead.account !== undefined && lead.account !== activeAccount.account)
 
     const isIdle = (sessionID: string, lead: Lead, ignoreSelfRetiring = false): boolean => {
       if (lifetime.signal.aborted) return false
@@ -415,8 +429,22 @@ export function createGeminiLeadPlugin({
       const now = Date.now()
       if (lead.idleSince === undefined) lead.idleSince = now
       clearTimer(lead)
-      const overCap = leads.size + openingSlots > maxProcesses
       const blockedUntil = retireBlocked(lead, now) ? lead.saveRetryAt : undefined
+      if (isAccountStale(lead)) {
+        if (blockedUntil === undefined) {
+          void retire(sessionID, lead)
+          return
+        }
+        const wait = Math.min(Math.max(0, blockedUntil - now), MAX_TIMER_MS)
+        lead.timer = setTimeout(() => {
+          lead.timer = undefined
+          if (leads.get(sessionID) !== lead) return
+          scheduleIdle(sessionID, false)
+        }, wait)
+        lead.timer.unref()
+        return
+      }
+      const overCap = leads.size + openingSlots > maxProcesses
       let targetAt: number | undefined
       if (blockedUntil !== undefined) {
         if (overCap) targetAt = blockedUntil
@@ -444,6 +472,24 @@ export function createGeminiLeadPlugin({
       }
       if (checkCap && overCap && blockedUntil === undefined) void enforceCap()
     }
+
+    const unsubscribeAccount = monitor?.subscribe(state => {
+      if (lifetime.signal.aborted || state.kind === "unknown") return
+      const previous = activeAccount
+      activeAccount = state
+      if (state.kind === "signed-out") {
+        console.warn("Gemini lead: Antigravity signed out; retiring idle Antigravity processes")
+      } else {
+        const from = previous?.kind === "signed-in" ? ` from ${previous.account}` : ""
+        console.warn(`Gemini lead: Antigravity account switched${from} to ${state.account}; retiring idle Antigravity processes`)
+      }
+      const now = Date.now()
+      for (const [sessionID, lead] of [...leads]) {
+        if (!isAccountStale(lead)) continue
+        if (canRetireNow(sessionID, lead, false, now)) void retire(sessionID, lead)
+        else if (isIdle(sessionID, lead)) scheduleIdle(sessionID, false)
+      }
+    })
 
     const verifier = (sessionID: SessionID): Verifier => createSessionVerifier(ctx, sessionID)
 
@@ -724,6 +770,7 @@ export function createGeminiLeadPlugin({
           readonly recovered: boolean
           readonly trust?: Verifier
           readonly preRead?: Awaited<ReturnType<InputReader["read"]>>
+          readonly switchedAccount?: { readonly from: string; readonly to: string }
         }
 
     /** Reconciles the live process and durable `SessionRecord` with OpenCode's current request history. */
@@ -748,6 +795,14 @@ export function createGeminiLeadPlugin({
       const session = await ctx.session.get({ sessionID })
       const directory = session.location.directory
 
+      if (monitor !== undefined) {
+        const state = await monitor.current()
+        signal.throwIfAborted()
+        if (lifetime.signal.aborted) throw new Error("The Gemini lead plugin was unloaded")
+        activeAccount = state
+      }
+      const currentAccount = activeAccount?.kind === "signed-in" ? activeAccount.account : undefined
+
       const existing = leads.get(sessionID)
       let liveChat = existing?.chat
       const saved = existing?.record !== undefined ? existing.record : await records.get(sessionID)
@@ -771,10 +826,22 @@ export function createGeminiLeadPlugin({
         }
       }
 
-      // A dead process or a moved working directory cannot keep serving the chat. Nor can a new session whose first prompt
-      // was stopped before it was sent: the saved record describes the session before it, and this one knows nothing.
+      // A dead process, a moved working directory, or a stale Antigravity account cannot keep serving the chat.
+      // Nor can a new session whose first prompt was stopped before it was sent: the saved record describes the session before it, and this one knows nothing.
+      const existingStale = existing !== undefined && isAccountStale(existing)
       if (liveChat !== undefined && (!liveChat.alive || !sameDirectory(liveChat.directory, directory)
-        || (saved !== undefined && saved.acpSessionID !== liveChat.sessionId))) await retireLive()
+        || (saved !== undefined && saved.acpSessionID !== liveChat.sessionId)
+        || (existingStale && !liveChat.busy))) await retireLive()
+
+      const previousAccount = saved?.account !== undefined
+        ? saved.account
+        : (existingStale ? existing.account : undefined)
+      const accountSwitched = liveChat === undefined
+        && saved !== undefined
+        && previousAccount !== undefined
+        && currentAccount !== undefined
+        && previousAccount !== currentAccount
+      if (accountSwitched && compacting) throw notSeen()
 
       let decision = decide(request.messages, saved, { hasLiveChat: liveChat !== undefined })
       // If a graceful SIGTERM restart aborted an in-flight step (saving `interrupted`) and OpenCode resumed
@@ -798,6 +865,7 @@ export function createGeminiLeadPlugin({
           chat,
           reader,
           own,
+          ...(currentAccount === undefined ? {} : { account: currentAccount }),
           record,
           persistedRecord: persisted ? record : undefined,
           saving: Promise.resolve(),
@@ -837,6 +905,41 @@ export function createGeminiLeadPlugin({
         })
         const hasReceiptResult = [...receiptedIds].some(id => rawFresh.results.has(id))
         return { quiet: !rawFresh.starts && !hasReceiptResult, rawFresh }
+      }
+      // Switching Antigravity accounts invalidates the old account's ACP session: never attempt `session/resume` or
+      // `session/fork` on it. Preserve quiet-wake behavior, then open a fresh session with OpenCode history replay.
+      if (accountSwitched) {
+        const { catchUpEnd } = splitCatchUp(request.messages, 0, history)
+        const checkReader = readerFrom(saved.handled, catchUpEnd)
+        const checked = await quietCheck({ startIndex: catchUpEnd, reader: checkReader, recovered: true })
+        const hasReceiptInMessages = receiptedIds.size > 0 && request.messages.some(message =>
+          message.role === "tool" && message.content.some(part => part.type === "tool-result" && receiptedIds.has(part.id)))
+        if (!hasReceiptInMessages && checked.quiet && (settled || checked.rawFresh.inputs.length > 0)) {
+          return { kind: "quiet", saved, lead: undefined, unseen: true, reader: checkReader, rawFresh: checked.rawFresh }
+        }
+        const entry = await openAndInstall({
+          sessionID,
+          directory,
+          identity,
+          mode: { kind: "new" },
+          tools: leadTools(request.tools),
+          systemPrompt,
+          stop: signal,
+          due: {},
+          installLead: chat => install(chat, new InputReader()),
+        })
+        return {
+          kind: "chat",
+          lead: entry,
+          chat: entry.chat,
+          start: 0,
+          catchUp: true,
+          baseCheckpoints: [],
+          lastSettledMessageId: undefined,
+          recovered: true,
+          trust,
+          switchedAccount: { from: previousAccount, to: currentAccount },
+        }
       }
       const deferredLiveContinue = liveChat !== undefined
         && existing!.hasDeferred
@@ -1000,51 +1103,56 @@ export function createGeminiLeadPlugin({
         }
       }
       await retireLive()
+      let forkSwitchedAccount: { readonly from: string; readonly to: string } | undefined
       if (forkSource !== undefined) {
         const source = forkSource.record
-        const safe = boundary(request.messages, source)
-        if (safe !== undefined) {
-          const entry = await openAndInstall({
-            sessionID,
-            directory,
-            identity,
-            mode: { kind: "fork", sessionId: source.acpSessionID, messageId: safe.messageId, fallbackToNew: true },
-            tools: leadTools(request.tools),
-            systemPrompt,
-            stop: signal,
-            due: { unheard: source.unheard },
-            installLead: chat => {
-              if (chat.fellBack !== undefined) return install(chat, new InputReader())
-              const forkedRecord: SessionRecord = {
-                version: 1,
-                acpSessionID: chat.sessionId,
-                directory,
-                instructionsSent: source.instructionsSent,
-                checkpoints: safe.checkpoints,
-                handled: source.handled,
-                status: "idle",
+        if (source.account !== undefined && currentAccount !== undefined && source.account !== currentAccount) {
+          forkSwitchedAccount = { from: source.account, to: currentAccount }
+        } else {
+          const safe = boundary(request.messages, source)
+          if (safe !== undefined) {
+            const entry = await openAndInstall({
+              sessionID,
+              directory,
+              identity,
+              mode: { kind: "fork", sessionId: source.acpSessionID, messageId: safe.messageId, fallbackToNew: true },
+              tools: leadTools(request.tools),
+              systemPrompt,
+              stop: signal,
+              due: { unheard: source.unheard },
+              installLead: chat => {
+                if (chat.fellBack !== undefined) return install(chat, new InputReader())
+                const forkedRecord: SessionRecord = {
+                  version: 1,
+                  acpSessionID: chat.sessionId,
+                  directory,
+                  instructionsSent: source.instructionsSent,
+                  checkpoints: safe.checkpoints,
+                  handled: source.handled,
+                  status: "idle",
+                  lastSettledMessageId: safe.messageId,
+                  ...(source.unheard === undefined ? {} : { unheard: source.unheard }),
+                }
+                return install(chat, readerFrom(source.handled, safe.start), forkedRecord, false)
+              },
+            })
+            const { chat } = entry
+            if (chat.fellBack === undefined) {
+              return {
+                kind: "chat",
+                lead: entry,
+                chat,
+                start: safe.start,
+                catchUp: true,
+                baseCheckpoints: safe.checkpoints,
                 lastSettledMessageId: safe.messageId,
-                ...(source.unheard === undefined ? {} : { unheard: source.unheard }),
+                recovered: false,
+                trust,
               }
-              return install(chat, readerFrom(source.handled, safe.start), forkedRecord, false)
-            },
-          })
-          const { chat } = entry
-          if (chat.fellBack === undefined) {
-            return {
-              kind: "chat",
-              lead: entry,
-              chat,
-              start: safe.start,
-              catchUp: true,
-              baseCheckpoints: safe.checkpoints,
-              lastSettledMessageId: safe.messageId,
-              recovered: false,
-              trust,
             }
+            console.warn(`Gemini lead: fork for ${sessionID} fell back to a fresh ACP session (${acpFailure(chat.fellBack)})`)
+            return { kind: "chat", lead: entry, chat, start: 0, catchUp: true, baseCheckpoints: [], lastSettledMessageId: undefined, recovered: false, trust }
           }
-          console.warn(`Gemini lead: fork for ${sessionID} fell back to a fresh ACP session (${acpFailure(chat.fellBack)})`)
-          return { kind: "chat", lead: entry, chat, start: 0, catchUp: true, baseCheckpoints: [], lastSettledMessageId: undefined, recovered: false, trust }
         }
       }
       const entry = await openAndInstall({
@@ -1058,7 +1166,18 @@ export function createGeminiLeadPlugin({
         due: {},
         installLead: chat => install(chat, new InputReader()),
       })
-      return { kind: "chat", lead: entry, chat: entry.chat, start: 0, catchUp: true, baseCheckpoints: [], lastSettledMessageId: undefined, recovered: wasRecovered, trust }
+      return {
+        kind: "chat",
+        lead: entry,
+        chat: entry.chat,
+        start: 0,
+        catchUp: true,
+        baseCheckpoints: [],
+        lastSettledMessageId: undefined,
+        recovered: wasRecovered,
+        trust,
+        ...(forkSwitchedAccount === undefined ? {} : { switchedAccount: forkSwitchedAccount }),
+      }
     }
 
     function stepEnded(sessionID: string): void {
@@ -1174,7 +1293,10 @@ export function createGeminiLeadPlugin({
         else stepAfterIDs.set(sessionID, before.id)
         const compact = pendingCompactions.get(sessionID)
         pendingCompactions.delete(sessionID)
-        const { lead: entry, chat, start, catchUp: allowCatchUp, baseCheckpoints, lastSettledMessageId, recovered } = prepared
+        const { lead: entry, chat, start, catchUp: allowCatchUp, baseCheckpoints, lastSettledMessageId, recovered, switchedAccount } = prepared
+        if (switchedAccount !== undefined) {
+          console.warn(`Gemini lead: Antigravity switched from ${switchedAccount.from} to ${switchedAccount.to} for ${sessionID}; opened a fresh Antigravity session with history replay`)
+        }
         const trust = prepared.trust ?? verifier(sessionID)
 
         const { catchUpEnd, hasCatchUp } = allowCatchUp ? splitCatchUp(request.messages, start, history) : { catchUpEnd: start, hasCatchUp: false }
@@ -1367,6 +1489,20 @@ export function createGeminiLeadPlugin({
               }).catch(error => console.warn(`Gemini lead: could not save interrupted checkpoint for ${sessionID}: ${String(error)}`))
             }
           }
+          if (switchedAccount !== undefined && beforeSendRan && step?.incompleteStaging !== true && !lifetime.signal.aborted && !deletedSessions.has(sessionID)) {
+            const noticeId = SessionMessage.ID.create()
+            entry.own.add(noticeId)
+            inboxes.holds(sessionID, [...heldIds, noticeId])
+            const text = `Gemini lead: Antigravity switched from ${switchedAccount.from} to ${switchedAccount.to}. Started a fresh Antigravity session under ${switchedAccount.to} and replayed this conversation's OpenCode history; prompt cache and Antigravity-internal state start fresh. This note is for the user; no action is needed.`
+            await ctx.session.synthetic({
+              sessionID,
+              id: noticeId,
+              text,
+              description: "Antigravity account switched",
+              metadata: { source: GEMINI_LEAD_PROVIDER },
+              resume: false,
+            }).catch(error => console.warn(`Gemini lead: could not post account-switch notice for ${sessionID} (${String(error)})`))
+          }
         }
       } finally {
         stepEnded(sessionID)
@@ -1505,6 +1641,8 @@ export function createGeminiLeadPlugin({
 
     const finish = async () => {
       lifetime.abort()
+      unsubscribeAccount?.()
+      monitor?.close()
       for (const lead of leads.values()) clearTimer(lead)
       await Promise.all([
         ...[...leads.keys()].map(sessionID => close(sessionID, false)),
