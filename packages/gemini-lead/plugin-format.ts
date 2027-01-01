@@ -3,6 +3,7 @@ import { Usage, type Message, type SystemPart, type TextRequest } from "@opencod
 import type { Plugin } from "@opencode/plugin"
 import { createHash } from "node:crypto"
 import { HARNESS_MACHINE, type HarnessItem } from "@opencode-kit/core/capabilities"
+import type { AccountMonitor } from "./account-watch.ts"
 import { AcpRpcError, AcpUncertainError } from "./acp/client.ts"
 import type { Params } from "./acp/connection.ts"
 import { omitted } from "./attachments.ts"
@@ -37,6 +38,8 @@ export interface GeminiLeadOptions extends ProcessLifetimePolicy {
   readonly steerReadMs?: number
   /** Explicit model selector for `kind: "generate"` requests (such as `/goal`'s reviewer). When omitted, uses `account-routing`. */
   readonly generateModel?: (sessionID: string) => Promise<{ readonly providerID: string; readonly id: string } | undefined>
+  /** Optional Antigravity account monitor used to retire idle processes and start fresh sessions on account switches. */
+  readonly createAccountMonitor?: () => AccountMonitor
 }
 
 /** Calls from before this agy process whose results it may still have to hear. */

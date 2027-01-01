@@ -39,6 +39,8 @@ export interface SessionRecord {
   readonly lastStop?: string
   /** Reused by every agy process of this chat. Absent in records from before it was kept. */
   readonly identity?: ChatIdentity
+  /** Antigravity account email that owns `acpSessionID`. Absent in records from before account tracking. */
+  readonly account?: string
 }
 
 const VALID_STATUS = new Set<string>(["idle", "parked", "running", "interrupted"])
@@ -82,6 +84,7 @@ export function decodeRecord(value: unknown): SessionRecord | undefined {
   if (!Array.isArray(value.checkpoints) || !Array.isArray(value.handled)) return undefined
   if (value.lastSettledMessageId !== undefined && typeof value.lastSettledMessageId !== "string") return undefined
   if (value.lastStop !== undefined && typeof value.lastStop !== "string") return undefined
+  if (value.account !== undefined && (typeof value.account !== "string" || value.account.trim() === "")) return undefined
 
   const checkpoints: Checkpoint[] = []
   for (const item of value.checkpoints) {
@@ -111,6 +114,7 @@ export function decodeRecord(value: unknown): SessionRecord | undefined {
     ...(unheard === undefined ? {} : { unheard }),
     ...(value.lastStop === undefined ? {} : { lastStop: value.lastStop }),
     ...(identity === undefined ? {} : { identity }),
+    ...(value.account === undefined ? {} : { account: value.account }),
   }
 }
 

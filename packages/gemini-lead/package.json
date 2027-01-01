@@ -15,6 +15,7 @@
   "type": "module",
   "exports": {
     ".": "./index.ts",
+    "./account-watch": "./account-watch.ts",
     "./acp/client": "./acp/client.ts",
     "./acp/connection": "./acp/connection.ts",
     "./acp/process": "./acp/process.ts",
