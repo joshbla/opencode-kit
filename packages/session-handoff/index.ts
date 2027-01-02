@@ -1,4 +1,5 @@
 import { createCommandForms } from "@opencode-kit/core/command-form"
+import { registerHandedOffSession } from "@opencode-kit/core/capabilities"
 import { Plugin } from "@opencode/plugin"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
 import type { Plugin as NativePlugin } from "@opencode/plugin/effect"
@@ -45,7 +46,11 @@ const plugin: NativePlugin.Plugin = {
           catch { console.warn("Handoff telemetry could not observe an execution event.") }
         }
       })().catch(() => { if (!lifetime.signal.aborted) console.warn("Handoff telemetry subscription stopped.") })
-      return async () => { lifetime.abort(); await forms.dispose() }
+      // Outlives this location's hooks, so register last: a setup that fails earlier leaves none behind.
+      const disposeHandedOff = ctx.location?.directory === undefined
+        ? () => {}
+        : registerHandedOffSession(ctx.location.directory, sessionID => api.isHandedOff(sessionID))
+      return async () => { disposeHandedOff(); lifetime.abort(); await forms.dispose() }
     } })).effect(native)
     // Stop only the handed-off run's continuation. A bare interrupt counts as a
     // shutdown, which leaves OpenCode's execution claim in place, so the next

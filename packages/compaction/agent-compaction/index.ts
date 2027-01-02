@@ -2,10 +2,12 @@ import { createCommandForms } from "@opencode-kit/core/command-form"
 import { withKitMetadata } from "@opencode-kit/core/messages"
 import { createMessageID } from "@opencode-kit/core/runtime"
 import { recordNotice } from "@opencode-kit/core/notice-origin"
+import { setTimeout as delay } from "node:timers/promises"
 import { Plugin } from "@opencode/plugin"
 import { registerHarnessCompactionObserver } from "@opencode-kit/core/harness-runtime"
 import { includedChildrenOf } from "../context-checkpoint.ts"
 import { errorText, ManualCompactionError, provideCompaction, service, transcriptDirectory } from "./compaction.ts"
+import { createIdleScheduler, idleOption, idlePolicy } from "./idle.ts"
 import { AgentCompaction } from "./rpc.ts"
 import { sections } from "./summary.ts"
 
@@ -13,7 +15,7 @@ export default Plugin.define({
   id: "agent-compaction",
   async setup(ctx) {
     const includedChildren = includedChildrenOf(ctx.options)
-    const api = service(ctx, transcriptDirectory(ctx.options), includedChildren)
+    const api = service(ctx, transcriptDirectory(ctx.options), includedChildren, idleOption(ctx.options))
     await ctx.rpc.register(AgentCompaction, {
       command: async (input, { error }) => {
         const { sessionID, argument } = input as { sessionID: string; argument: string }
@@ -46,12 +48,12 @@ export default Plugin.define({
       await notice(sessionID, text)
     }
     await ctx.command.transform(editor => editor.add({
-      name: "compaction", description: "/compaction to choose, /compaction <n> to allow n more, /compaction status for history, or /compaction off",
+      name: "compaction", description: "/compaction to choose, /compaction <n> to allow n more, /compaction status for history, /compaction idle on or off, or /compaction off",
       async execute({ sessionID, prompt }) {
         if (prompt.text.trim() !== "") return run(sessionID, prompt.text)
         try {
           if ((await ctx.session.get({ sessionID })).parentID !== undefined) return await run(sessionID, prompt.text)
-          const { enabled, text } = await api.overview(sessionID)
+          const { enabled, idle, text } = await api.overview(sessionID)
           await forms.open({
             sessionID, title: "Compaction",
             field: {
@@ -62,7 +64,8 @@ export default Plugin.define({
                 { value: "1", label: "Allow 1 compaction" },
                 { value: "3", label: "Allow 3 compactions" },
                 { value: "5", label: "Allow 5 compactions" },
-                ...(enabled ? [{ value: "off", label: "Turn compaction off" }] : []),
+                idle ? { value: "idle off", label: "Turn idle compaction off" } : { value: "idle on", label: "Turn idle compaction on" },
+                ...(enabled || idle ? [{ value: "off", label: "Turn all compaction off" }] : []),
                 { value: "status", label: "Show full status" },
                 { value: "cancel", label: "Cancel" },
               ],
@@ -91,8 +94,10 @@ export default Plugin.define({
       },
     }))
     // A rejected session hook ends the agent's turn, so failures are logged and the work goes on. Only the user's own
-    // `/compact` without a summary is stopped, because OpenCode would otherwise compact with its default one.
+    // `/compact` or an idle compaction without a summary is stopped, because OpenCode would otherwise compact with its default one.
+    let scheduler: ReturnType<typeof createIdleScheduler> | undefined
     await ctx.session.hook("compaction", async event => {
+      scheduler?.onCompacting(event.sessionID)
       try { await api.compacting(event) }
       catch (cause) {
         if (cause instanceof ManualCompactionError) throw cause
@@ -107,9 +112,27 @@ export default Plugin.define({
       try { await api.forked(event.sessionID) }
       catch { console.warn(`Compaction history could not be copied to forked session ${event.sessionID}.`) }
     })
+    await ctx.session.hook("experimental.idle", event => { scheduler?.onIdle(event) })
+    await ctx.session.hook("prompt", event => { scheduler?.onPrompt(event.sessionID) })
     // These outlive this location's hooks, so they come last: a setup that fails earlier leaves none behind.
     const withdraw = provideCompaction(ctx, transcriptDirectory(ctx.options), includedChildren)
     const unobserve = registerHarnessCompactionObserver({ onCompacted: api.harnessCompacted, onFailed: api.harnessCompactionFailed })
-    return async () => { withdraw(); unobserve(); await forms.dispose() }
+    const idle = createIdleScheduler({ directory: ctx.location.directory, ...idlePolicy(ctx, api.idleEnabled), compact: api.compactIdle })
+    scheduler = idle
+    const lifetime = new AbortController()
+    void (async () => {
+      while (!lifetime.signal.aborted) {
+        try {
+          for await (const event of ctx.event.subscribe({ signal: lifetime.signal, types: ["session.execution.started", "session.execution.succeeded", "session.inbox.enqueued", "session.inbox.delivered"] })) {
+            if (event.type === "session.execution.started") idle.onExecutionStarted(event.data.sessionID)
+            else if (event.type === "session.execution.succeeded") void idle.onExecutionSucceeded(event.data.sessionID)
+            else if (event.type === "session.inbox.enqueued") idle.onInboxEvent(event.data.sessionID, event.data.inboxID, "enqueued")
+            else if (event.type === "session.inbox.delivered") idle.onInboxEvent(event.data.sessionID, event.data.inboxID, "delivered")
+          }
+        } catch (error) { if (!lifetime.signal.aborted) console.warn(`Idle compaction's events stopped: ${String(error)}`) }
+        await delay(1000, undefined, { signal: lifetime.signal }).catch(() => {})
+      }
+    })()
+    return async () => { lifetime.abort(); idle.dispose(); withdraw(); unobserve(); await forms.dispose() }
   },
 })

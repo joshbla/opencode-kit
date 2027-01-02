@@ -149,11 +149,9 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
       text: summary({ ...found.chain, sessions: [] }),
     }
   }
-  /** Read before anything irreversible. A chat that never turned compaction on has no instruction entry, so its handoff never calls that plugin. */
-  async function usesCompaction(id: string): Promise<boolean> {
-    const entries = await ctx.session.instructions.entry.list({ sessionID: id as ID })
-    if (!entries.some(entry => entry.key === rpc.instructionKey)) return false
-    try { return (await compactionState(ctx, id))?.enabled === true }
+  /** Verify before anything irreversible that a loaded compaction plugin can be read; degrades when absent. */
+  async function verifyCompactionReadable(id: string): Promise<void> {
+    try { await compactionState(ctx, id) }
     catch (error) { throw new Error(`Nothing was handed off: this chat's compaction setting, which its successor inherits, could not be read. Try again. ${errorText(error)}`) }
   }
   async function transfer(id: string, note: string, context: ToolContext) {
@@ -168,7 +166,7 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
       if (current.sessionID !== id || current.state !== "active") throw new Error("This chat has already handed off or needs user recovery. No new chat was created.")
       const session = await ctx.session.get({ sessionID: id as ID })
       if (session.parentID !== undefined) throw new Error("Only top-level sessions may hand off.")
-      const compacting = await usesCompaction(id)
+      await verifyCompactionReadable(id)
       const harness = holdForHandoff(id)
       try {
         // Invoke the actual registered guard, preserving caller identity and its
@@ -194,7 +192,7 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
         await ctx.storage.set(found.key, chain)
         await ctx.storage.set(`member/${successor.id}`, found.key)
         await ctx.session.instructions.entry.put({ sessionID: successor.id, key: "session-handoff", value: successorNote })
-        if (compacting) await inheritCompaction(ctx, id, successor.id)
+        await inheritCompaction(ctx, id, successor.id)
         await ctx.session.prompt({ sessionID: successor.id, text, metadata: withKitMetadata(undefined, { kind: "handoff-opening" }) as Metadata })
         const baseline = await historyWrapUps(id)
         const stopRecord: StopRecord = promptVersions.get(id) === promptVersion
@@ -296,5 +294,13 @@ export function service(ctx: Plugin.Context, notify: (event: { previousSessionID
     if (found === undefined) return false
     return found.chain.sessions.some(item => item.sessionID === id && item.state === "completed")
   }
-  return { find, command, overview, transfer, observe, prompted, shouldStop }
+  async function isHandedOff(id: string): Promise<boolean> {
+    if (stopCache.get(id)?.stopped === false) return false
+    const stored = readStop(await ctx.storage.get(`${stopPrefix}${id}`))
+    if (stored !== undefined) return stored.stopped
+    const found = await find(id)
+    if (found === undefined) return false
+    return found.chain.sessions.some(item => item.sessionID === id && item.state === "completed")
+  }
+  return { find, command, overview, transfer, observe, prompted, shouldStop, isHandedOff }
 }

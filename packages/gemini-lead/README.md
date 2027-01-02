@@ -127,7 +127,7 @@ Each chat persists a `SessionRecord` in `ctx.storage` tracking its ACP session I
 - **Mid-turn restart / fork / rewind:** Forks back to the deepest guaranteed-settled `messageId` via `session/fork` (or falls back to a fresh session seeded once with a `<conversation-checkpoint>` if `agy` refuses) and bridges only post-boundary turns.
 - **Directory move:** Retires the previous process and resumes in the new directory.
 - **Model switching:** Switching away from `gemini-lead` replaces recorded `antigravity_*` calls with concise text records via `foreign-history.ts` so OpenAI, Anthropic, and Gemini API adapters accept the history cleanly.
-- **Compaction:** Delegates `/compact <focus>` and automatic ~510,000-token compaction to Antigravity while keeping OpenCode's stored history intact; pairs with [`agent-compaction`](../compaction/agent-compaction/README.md#gemini-lead-chats) for allowance tracking and notes.
+- **Compaction:** Delegates `/compact <focus>`, pre-cache-expiry idle compaction on live sessions (`compactLive`, never spawning retired processes), and automatic ~510,000-token compaction to Antigravity while keeping OpenCode's stored history intact; pairs with [`agent-compaction`](../compaction/agent-compaction/README.md#gemini-lead-chats) for allowance tracking and notes.
 
 ## Plugin reloads
 

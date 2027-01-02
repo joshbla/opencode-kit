@@ -91,9 +91,19 @@ export interface HarnessCompactionResult {
   readonly tokensAfter: number
 }
 
+export interface HarnessCompactionLive {
+  readonly focus: string
+  /** Minimum context tokens required before compacting; checked against the live meter when supplied. */
+  readonly minTokens?: number
+}
+
+export type HarnessLiveCompactionResult =
+  | ({ readonly status: "compacted" } & HarnessCompactionResult)
+  | { readonly status: "skipped"; readonly reason: string }
+
 export interface HarnessCompactionEvent {
   readonly sessionID: string
-  readonly by: "agent" | "user" | "auto"
+  readonly by: "agent" | "user" | "auto" | "idle"
   readonly covers: string
   readonly tokensBefore: number
   readonly tokensAfter: number
@@ -123,6 +133,9 @@ export interface HarnessRuntime {
   requestCompaction?(sessionID: string, request: HarnessCompactionRequest): boolean
   /** Undefined when it did not compact now. Either way the runtime answers OpenCode's own compaction request with the outcome. */
   compactNow?(sessionID: string, input: HarnessCompactionNow): Promise<HarnessCompactionResult | undefined>
+  /** Compacts a live, idle harness session without spawning a retired process or routing through OpenCode's compaction request.
+   * Returns undefined when this runtime does not hold a live session for `sessionID`. */
+  compactLive?(sessionID: string, input: HarnessCompactionLive): Promise<HarnessLiveCompactionResult | undefined>
 }
 
 export interface HarnessCompactionObserver {
@@ -219,6 +232,11 @@ export interface EditExtractor {
   extract(part: ToolPart): readonly string[]
 }
 
+/** Whether this session has running execution, active/running descendants, uncollected background work, or pending reports. */
+export type ActiveBranchWork = (sessionID: string) => Promise<boolean>
+/** Whether this session is a completed/handed-off predecessor that should not be compacted while idle. */
+export type HandedOffSession = (sessionID: string) => Promise<boolean>
+
 // ---- Registry ----
 
 // Each registration gets its own entry, so registering one value twice still gives two independent registrations.
@@ -241,6 +259,8 @@ const createRegistry = () => ({
   reportEnrichers: new Set() as Slot<ReportEnricher>,
   editExtractors: new Set() as Slot<EditExtractor>,
   openRouterProviders: new Set() as Slot<Scoped<readonly string[]>>,
+  activeBranchWork: new Set() as Slot<Scoped<ActiveBranchWork>>,
+  handedOffSessions: new Set() as Slot<Scoped<HandedOffSession>>,
 })
 
 type Registry = ReturnType<typeof createRegistry>
@@ -271,6 +291,8 @@ function getRegistry(): Registry {
   if (existing.reportEnrichers === undefined) existing.reportEnrichers = new Set()
   if (existing.editExtractors === undefined) existing.editExtractors = new Set()
   if (existing.openRouterProviders === undefined) existing.openRouterProviders = new Set()
+  if (existing.activeBranchWork === undefined) existing.activeBranchWork = new Set()
+  if (existing.handedOffSessions === undefined) existing.handedOffSessions = new Set()
   return existing as Registry
 }
 
@@ -413,6 +435,15 @@ export async function compactHarnessSession(sessionID: string, input: HarnessCom
   return undefined
 }
 
+/** Compacts a live, idle harness session in the runtime that holds it. Returns `skipped` when no live runtime holds the session. */
+export async function compactHarnessLive(sessionID: string, input: HarnessCompactionLive): Promise<HarnessLiveCompactionResult> {
+  for (const runtime of harnessRuntimes()) {
+    const result = await runtime.compactLive?.(sessionID, input)
+    if (result !== undefined) return result
+  }
+  return { status: "skipped", reason: "no-live-runtime" }
+}
+
 /** Observers of different folders write to the same storage, so the first that succeeds is enough. */
 async function notifyObserver(sessionID: string, tell: (observer: HarnessCompactionObserver) => void | Promise<void>): Promise<void> {
   for (const observer of all(getRegistry().harnessCompactionObservers).reverse()) {
@@ -536,4 +567,26 @@ export function registerOpenRouterProviders(directory: string, providers: readon
 export function registeredOpenRouterProviders(directory: string): readonly string[] | undefined {
   const found = scoped(getRegistry().openRouterProviders, directory)
   return found === undefined ? undefined : [...found]
+}
+
+// ---- Idle compaction guards ----
+
+export const registerActiveBranchWork = (directory: string, provider: ActiveBranchWork): Dispose =>
+  register(getRegistry().activeBranchWork, { directory: directoryKey(directory), provider })
+
+/** Whether the session has active branch work. Fails closed (true) when the registered provider throws; false when none is registered. */
+export async function hasActiveBranchWork(directory: string, sessionID: string): Promise<boolean> {
+  const check = scoped(getRegistry().activeBranchWork, directory)
+  if (check === undefined) return false
+  try { return await check(sessionID) } catch { return true }
+}
+
+export const registerHandedOffSession = (directory: string, provider: HandedOffSession): Dispose =>
+  register(getRegistry().handedOffSessions, { directory: directoryKey(directory), provider })
+
+/** Whether the session is a completed/handed-off predecessor. Fails closed (true) when the registered provider throws; false when none is registered. */
+export async function isHandedOffSession(directory: string, sessionID: string): Promise<boolean> {
+  const check = scoped(getRegistry().handedOffSessions, directory)
+  if (check === undefined) return false
+  try { return await check(sessionID) } catch { return true }
 }

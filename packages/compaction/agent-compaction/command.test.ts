@@ -20,7 +20,8 @@ async function setup(t: TestContext, sessionID: string, parentID?: string) {
     model: { list: async () => ({ data: [] }) },
     experimental: { push: { hook: async () => {} } },
     event: {
-      async *subscribe({ signal }: { signal: AbortSignal }) {
+      async *subscribe({ signal, types }: { signal: AbortSignal; types: string[] }) {
+        if (!types.includes("form.replied")) return
         signal.addEventListener("abort", () => wake())
         while (!signal.aborted) {
           while (events.length > 0) yield events.shift()
@@ -72,7 +73,7 @@ test("bare /compaction asks, and the answer runs like a typed argument", async t
   assert.deepEqual(chat.notices, [])
   assert.equal(chat.forms[0].title, "Compaction")
   assert.equal(chat.forms[0].fields[0].description, "Compaction is off. Choose how many compactions to allow before handoff, or type any positive number.")
-  assert.deepEqual(values(chat.forms[0]), ["2", "1", "3", "5", "status", "cancel"])
+  assert.deepEqual(values(chat.forms[0]), ["2", "1", "3", "5", "idle on", "status", "cancel"])
   await chat.answer("4")
   assert.match(chat.notices[0].text, /^Compaction enabled: the agent may compact this chat 4 more times/)
 
@@ -81,7 +82,7 @@ test("bare /compaction asks, and the answer runs like a typed argument", async t
   const span = { id: "msg_1", by: "agent", at: 0, tokens: 1, covers: "earlier work", userMessages: 0, transcript: null, source: "antigravity", cost: 1 }
   chat.store.set(key, { ...chat.store.get(key) as object, remaining: 3, spans: [span] })
   await chat.run("")
-  assert.deepEqual(values(chat.forms[1]), ["2", "1", "3", "5", "off", "status", "cancel"])
+  assert.deepEqual(values(chat.forms[1]), ["2", "1", "3", "5", "idle on", "off", "status", "cancel"])
   assert.match(chat.forms[1].fields[0].description, /^Compaction is on\. The agent has compacted this chat 1 of 4 times;.*No model has answered here yet/)
   assert.doesNotMatch(chat.forms[1].fields[0].description, /earlier work/)
   await chat.answer("lots")
@@ -98,4 +99,15 @@ test("bare /compaction shows a sub-agent its status, and reports a form that can
   chat.failForms(new Error("no forms here"))
   await chat.run("")
   assert.deepEqual(chat.notices.map(notice => notice.text), ["no forms here"])
+})
+
+test("/compaction idle on and off reach the chat from an argument and from the form", async t => {
+  const chat = await setup(t, "ses_compaction_idle")
+  await chat.run("idle on")
+  assert.match(chat.notices[0].text, /^Idle compaction is on for this chat/)
+  await chat.run("")
+  assert.deepEqual(values(chat.forms[0]), ["2", "1", "3", "5", "idle off", "off", "status", "cancel"])
+  assert.match(chat.forms[0].fields[0].description, /^Compaction is off\. Idle compaction is on\. Choose/)
+  await chat.answer("idle off")
+  assert.match(chat.notices[1].text, /^Idle compaction is off for this chat/)
 })

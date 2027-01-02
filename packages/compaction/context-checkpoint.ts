@@ -209,12 +209,13 @@ export function createCheckpointPlugin(): Plugin.Plugin {
         if (child && !includedChildren.has(event.agent)) return
         const history = await ctx.session.context({ sessionID: event.sessionID })
         const setting = await compactionState(ctx, event.sessionID)
-        // With agent-controlled compaction on, a compacted chat (OpenCode or Antigravity) starts a new cycle of notes.
+        // A compacted chat (OpenCode or Antigravity) starts a new cycle of notes, whoever compacted it.
         const enabled = setting !== undefined && setting.enabled ? setting : undefined
         const compaction = child && enabled === undefined ? undefined : (setting?.latest ?? latestCompaction(history))
         const changed = state?.compaction !== compaction
         if (changed) {
-          state = { ...(state === undefined ? { version: 4, child, announced: 0, pending: null } : state), compaction, ...(enabled === undefined ? {} : { announced: 0, pending: null, stage: 0 }) }
+          state = { ...(state === undefined ? { version: 4, child, announced: 0, pending: null } : state), compaction, ...(child && enabled === undefined ? {} : { announced: 0, pending: null }),
+            ...(enabled === undefined && state?.stage === undefined ? {} : { stage: 0 }) }
           await ctx.storage.set(key, state)
         }
         const compactedChild = child && enabled !== undefined && enabled.used > 0

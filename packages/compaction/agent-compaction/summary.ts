@@ -6,7 +6,7 @@ export type History = Awaited<ReturnType<Plugin.Context["session"]["context"]>>
 type Assistant = Extract<History[number], { type: "assistant" }>
 /** `handoff` marks the opening note of a handoff successor, which is stored as a user message. */
 export type UserMessage = { id: string; at: number; compaction: number; text: string; from: "user" | "handoff" }
-export type SpanBy = "agent" | "user" | "auto"
+export type SpanBy = "agent" | "user" | "auto" | "idle"
 /** One completed compaction. `transcript` is null when Antigravity owns the logs or the file could not be written. */
 export type Span = {
   id: string
@@ -25,6 +25,8 @@ export type Span = {
   afterID?: string
   /** Allowance consumed by this compaction (1 for counted agent/auto compactions, 0 otherwise). */
   cost?: number
+  /** The agent's last reply before an idle compaction, which the user may answer next. */
+  finalReply?: string
   /** Antigravity compacted although the allowance was already used up. */
   over?: true
   /** Changed files in the part it covered. Records from before this was kept have one list for the whole chat instead. */
@@ -105,6 +107,19 @@ export function userMessages(history: History, compaction: number): UserMessage[
     text: [message.text, ...(message.files === undefined ? [] : message.files.map(file => `[Attached ${file.mime}${file.name === undefined ? "" : `: ${file.name}`}]`))].join("\n") }])
 }
 
+/** Characters of the last reply kept verbatim through an idle compaction. */
+const finalReplyBudget = 24_000
+
+/** The text of one reply, without its tool calls. Undefined when it has none. */
+export function extractFinalReply(history: History, assistantID: string): string | undefined {
+  const reply = history.find(message => message.type === "assistant" && message.id === assistantID)
+  if (reply?.type !== "assistant") return undefined
+  const parts = reply.content.flatMap(part => part.type === "text" && part.text.trim() !== "" ? [part.text] : [])
+  if (parts.length === 0) return undefined
+  const text = parts.length === 1 ? parts[0]! : parts.join("\n")
+  return text.trim() === "" ? undefined : fit([text], finalReplyBudget)[0]
+}
+
 export function changedFiles(history: History, directory: string): string[] {
   return shownPaths(history.flatMap(message => message.type === "assistant"
     ? message.content.flatMap(part => part.type === "tool" ? editedPaths(part) : []) : []), directory)
@@ -152,7 +167,17 @@ const tag = (message: UserMessage) => message.from === "handoff" ? "handoff-note
 export function spanTrigger(span: Pick<Span, "by" | "source" | "over">): string {
   if (span.by === "agent") return "requested by you"
   if (span.by === "auto") return span.source === "antigravity" ? `triggered automatically by Antigravity${span.over === true ? ", over the allowance" : ""}` : "done automatically because it was long overdue"
+  if (span.by === "idle") return "automatically while idle"
   return "requested by the user"
+}
+
+const idleIntro = "It was compacted automatically while idle, shortly before its prompt cache would have expired. That is routine: nothing went wrong, and it used none of the compactions allowed here. Work did not stop in the middle of anything, so let the user's next message decide what to do."
+
+/** The reply an idle compaction took out of view. Nothing when a later compaction came after it. */
+function finalReplyPart(spans: readonly Span[]): string[] {
+  const latest = spans.at(-1)
+  if (latest?.by !== "idle" || latest.finalReply === undefined || latest.finalReply === "") return []
+  return [`Your last reply before the compaction, as the user saw it. Their next message may refer to it.\n<final-reply-before-compaction>\n${latest.finalReply}\n</final-reply-before-compaction>`]
 }
 
 export function spanSize(span: Pick<Span, "tokens" | "tokensAfter">): string {
@@ -167,6 +192,7 @@ export function spanSize(span: Pick<Span, "tokens" | "tokensAfter">): string {
 /** What the plugin recorded itself, placed right after the checkpoint in non-Gemini chats. */
 export function record(input: { spans: readonly Span[]; messages: readonly UserMessage[]; files: readonly string[]; enabled: boolean; remaining: number; child?: boolean }): string {
   const count = input.spans.length
+  const idle = input.spans.at(-1)?.by === "idle"
   const handoff = input.messages.some(message => message.from === "handoff")
   const texts = fit(input.messages.map(message => message.text), userMessageBudget)
   const spans = input.spans.map((span, index) => {
@@ -175,13 +201,14 @@ export function record(input: { spans: readonly Span[]; messages: readonly UserM
     return `${index + 1}. ${stamp(span.at)}, ${spanTrigger(span)}${spanSize(span)}${cover}${logLine}`
   })
   return [
-    `${recordLabel}: this chat has now been compacted ${count === 1 ? "once" : `${count} times`}. The checkpoint above stands in for everything before it. The lists below were copied from the chat's history by the plugin, not written by a model. They are history, not new requests; continue from the summary's next steps unless a newer message says otherwise.`,
+    `${recordLabel}: this chat has now been compacted ${count === 1 ? "once" : `${count} times`}. The checkpoint above stands in for everything before it. The lists below were copied from the chat's history by the plugin, not written by a model. They are history, not new requests${idle ? `. ${idleIntro}` : "; continue from the summary's next steps unless a newer message says otherwise."}`,
     `Compactions of this chat:\n${spans.join("\n")}\n${next(input.enabled, input.remaining, input.child === true)}`,
     `The transcripts hold the exact earlier messages and tool results, except reasoning. Search them (for example with grep) whenever you need a detail the summary lacks, rather than guessing.`,
     input.messages.length === 0 ? "No user messages were compacted."
       : `Every user message compacted so far, oldest first${handoff ? " (a handoff-note came from the previous session, not the user)" : ""}${texts.some((text, index) => text !== input.messages[index].text) ? ", with the longest ones shortened" : ", in full"}:\n\n${input.messages.map((message, index) =>
         `<${tag(message)} number="${index + 1}" compaction="${message.compaction}" sent="${stamp(message.at)}">\n${texts[index]}\n</${tag(message)}>`).join("\n\n")}`,
     `Files changed with edit tools in this chat (changes made through the shell or by sub-agents are not included):${input.files.length === 0 ? " none" : `\n${input.files.map(path => `- ${path}`).join("\n")}`}`,
+    ...finalReplyPart(input.spans),
   ].join("\n\n")
 }
 
@@ -200,9 +227,10 @@ export function geminiRecord(input: { spans: readonly Span[]; enabled: boolean; 
       : "If this chain has handoffs left, hand off with session_handoff at the next natural point. Otherwise finish the work in progress and tell the user that this chat went over its allowance and a fresh chat is needed."
   const intro = input.automatic
     ? `${recordLabel}: Antigravity compacted this chat by itself, because its context reached Antigravity's own limit.${input.spans.at(-1)?.cost === 1 ? " You missed the point where you should have compacted it, and this one used your allowance." : over ? ` You went over your allowance: ${input.child === true ? "the one compaction a sub-agent gets was" : "all the compactions allowed in this chat were"} already used, so this one was beyond what you were allowed.` : ""} It has now been compacted ${count === 1 ? "once" : `${count} times`}.`
-    : `${recordLabel}: this chat has now been compacted ${count === 1 ? "once" : `${count} times`} inside Antigravity. Its checkpoint holds the summary, the user's messages and the paths of the conversation logs.`
+    : `${recordLabel}: this chat has now been compacted ${count === 1 ? "once" : `${count} times`} inside Antigravity. Its checkpoint holds the summary, the user's messages and the paths of the conversation logs.${input.spans.at(-1)?.by === "idle" ? ` ${idleIntro}` : ""}`
   return [
     intro,
     `Compactions of this chat:\n${spans.join("\n")}\n${after}`,
+    ...finalReplyPart(input.spans),
   ].join("\n\n")
 }

@@ -6,14 +6,26 @@ import type { SessionCompaction, SessionContext, SessionStep } from "@opencode/p
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { registerCompactionProvider } from "@opencode-kit/core/capabilities"
 import { providerCapabilities } from "@opencode-kit/core/provider-capabilities"
-import { contextTokens, latestTokens } from "@opencode-kit/core/runtime"
+import { contextTokens, createMessageID, latestTokens } from "@opencode-kit/core/runtime"
 import { INCLUDED_CHILDREN } from "../context-checkpoint.ts"
 import {
+  compactHarnessLive,
   compactHarnessNow,
   requestHarnessCompaction,
   type HarnessCompactionEvent,
 } from "@opencode-kit/core/harness-runtime"
 import { checkpointAdvice, pointText } from "./advice.ts"
+import {
+  cancelIdleIntent,
+  consumeAbandonedInboxID,
+  type IdleEntry,
+  type IdleIntent,
+  idleState,
+  isColdCacheGenerate,
+  isProviderSuspended,
+  recordAbandonedInboxID,
+  sweepIdleIntents,
+} from "./idle.ts"
 import { compactionPoint } from "./point.ts"
 import { type CompactionState, instructionKey } from "./rpc.ts"
 import {
@@ -59,12 +71,15 @@ export type Chat = {
   notes: Note[]
   instructionMode?: "native" | "gemini"
   child?: true
+  /** The chat's own choice about idle compaction. Without one it follows the plugin's `idle` option. */
+  idle?: boolean
 }
 /** `files` holds only what was recorded before each compaction kept its own list. */
 type Kept = { messages: UserMessage[]; files: string[] }
 
 export type StatusRecord = {
   enabled: boolean
+  idleEnabled: boolean
   used: number
   remaining: number
   cycle: number
@@ -119,15 +134,18 @@ const idleFocus = "Keep everything the work still needs. Afterwards only say in 
 const agentFocus = (covers: string) => `Keep everything the work still needs. What is being compacted: ${covers}. Afterwards carry on with the task from your next steps.`
 const overdueCovers = "everything until then, compacted automatically"
 const userCovers = "compacted by the user"
+const idleCovers = "compacted automatically while idle"
 
-/** The user's own `/compact` has no summary to use. Nothing is compacted, which is better than a different summary than promised. */
+/** The user's own `/compact`, or an idle compaction, has no summary to use. Nothing is compacted, which is better than a different summary than promised. */
 export class ManualCompactionError extends Error {}
 
-export function parseCommand(argument: string): number | "status" | "off" {
+export function parseCommand(argument: string): number | "status" | "off" | "idle on" | "idle off" {
   const value = argument.trim()
   if (value === "" || value === "status") return "status"
   if (value === "off") return "off"
-  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Use /compaction <positive integer>, /compaction status, or /compaction off.")
+  const idle = /^idle\s+(on|off)$/.exec(value)
+  if (idle !== null) return idle[1] === "on" ? "idle on" : "idle off"
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Use /compaction <positive integer>, /compaction status, /compaction idle on, /compaction idle off, or /compaction off.")
   return Number(value)
 }
 
@@ -152,6 +170,7 @@ const used = (chat: Chat) => chat.spans.reduce((sum, span) => sum + spanCost(spa
 function byText({ by, source, over }: Span): string {
   if (by === "agent") return "the agent"
   if (by === "auto") return source === "antigravity" ? `Antigravity automatically${over === true ? ", over the allowance" : ""}` : "the plugin automatically"
+  if (by === "idle") return "the plugin while idle"
   return "you"
 }
 
@@ -177,6 +196,12 @@ async function locked<T>(id: string, work: () => Promise<T>): Promise<T> {
   locks.set(id, settled)
   try { return await task } finally { if (locks.get(id) === settled) locks.delete(id) }
 }
+
+// Tracks in-flight Gemini (harness) idle compactions across reloads so `stepping()` waits for `addHarness()` before reading `known`.
+const pendingGeminiIdleKey = Symbol.for("local.agent-compaction.pending-gemini-idle")
+const pendingGeminiIdleRegistry = globalThis as Record<symbol, Map<string, Promise<void>> | undefined>
+if (pendingGeminiIdleRegistry[pendingGeminiIdleKey] === undefined) pendingGeminiIdleRegistry[pendingGeminiIdleKey] = new Map()
+const pendingGeminiIdle = pendingGeminiIdleRegistry[pendingGeminiIdleKey]
 
 // Whether a chat has a record. Every write goes through this server, so a chat that never opted in costs one storage
 // read per server run instead of one per step.
@@ -214,8 +239,8 @@ function counted(chat: Chat, history: History): Chat {
   // Without the mark the checkpoint holds another summary, so it does not use the agent's allowance.
   const own = mark !== null && done.metadata !== undefined && done.metadata.agentCompaction === mark
   // An overdue compaction counts even when OpenCode had to write its summary.
-  const by: Span["by"] = span.by === "auto" ? "auto" : own ? "agent" : "user"
-  const cost = by !== "user" && chat.enabled && chat.remaining > 0 ? 1 : 0
+  const by: Span["by"] = span.by === "auto" || span.by === "idle" ? span.by : own ? "agent" : "user"
+  const cost = (by === "agent" || by === "auto") && chat.enabled && chat.remaining > 0 ? 1 : 0
   return {
     ...chat,
     capture: null,
@@ -308,7 +333,7 @@ function reconcileSpans(chat: Chat, history: History, revertMessageID: string | 
   return { chat: { ...chat, spans: surviving, remaining, notes }, changed: true, pruned: true }
 }
 
-export function service(ctx: Plugin.Context, transcripts: string, includedChildren: ReadonlySet<string> = INCLUDED_CHILDREN) {
+export function service(ctx: Plugin.Context, transcripts: string, includedChildren: ReadonlySet<string> = INCLUDED_CHILDREN, idleDefault = false, now: () => number = () => Date.now()) {
   async function load(id: string): Promise<Chat | undefined> {
     if (known.get(id) === false) return undefined
     const chat = await ctx.storage.get(chatKey(id)) as Chat | undefined
@@ -325,6 +350,17 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     if (session.parentID === undefined || session.agent === undefined || !includedChildren.has(session.agent)) return chat
     const base = chat === undefined ? emptyChat() : chat
     return { ...base, enabled: true, cycle: 1, remaining: Math.max(0, 1 - used(base)), child: true }
+  }
+  /** Only top-level chats are compacted while idle. `chat` is what `resolve` found, which also settles whether this is one. */
+  function idleOn(id: string, chat: Chat | undefined): boolean {
+    if (chat?.child === true || (!topLevel.has(id) && chat?.enabled !== true)) return false
+    return chat?.idle === undefined ? idleDefault : chat.idle
+  }
+  const idleEnabled = async (id: string): Promise<boolean> => idleOn(id, await resolve(id))
+  /** Says nothing where idle compaction was never turned on. */
+  function idleText(id: string, chat: Chat | undefined): string {
+    if (idleOn(id, chat)) return " Idle compaction is on."
+    return topLevel.has(id) && (idleDefault || chat?.idle !== undefined) ? " Idle compaction is off." : ""
   }
   async function save(id: string, chat: Chat): Promise<void> {
     known.set(id, true)
@@ -404,11 +440,13 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
 
   async function statusRecord(id: string): Promise<string> {
     const found = await resolve(id)
-    if (found === undefined) return "Compaction is off."
-    const chat = await reconcile(id, found, undefined, true)
-    if (!chat.enabled && chat.spans.length === 0) return "Compaction is off."
+    const idle = idleOn(id, found)
+    if (found === undefined && !idle) return "Compaction is off."
+    const chat = found === undefined ? emptyChat() : await reconcile(id, found, undefined, true)
+    if (!chat.enabled && !idle && chat.spans.length === 0) return "Compaction is off."
     const data: StatusRecord = {
       enabled: chat.enabled,
+      idleEnabled: idle,
       used: used(chat),
       remaining: chat.remaining,
       cycle: chat.cycle,
@@ -429,32 +467,47 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
   }
 
   /** What the command's form shows: the status without its history. */
-  async function overview(id: string): Promise<{ enabled: boolean; text: string }> {
+  async function overview(id: string): Promise<{ enabled: boolean; idle: boolean; text: string }> {
     const found = await resolve(id)
-    if (found === undefined) return { enabled: false, text: "Compaction is off." }
+    const idle = idleOn(id, found)
+    if (found === undefined) return { enabled: false, idle, text: `Compaction is off.${idleText(id, found)}` }
     const chat = await reconcile(id, found, undefined, true)
-    const head = status(chat).split("\n")[0]!
-    return { enabled: chat.enabled, text: chat.enabled ? `${head} ${await pointLine(id)}` : head }
+    const head = `${status(chat).split("\n")[0]!}${idleText(id, found)}`
+    return { enabled: chat.enabled, idle, text: chat.enabled ? `${head} ${await pointLine(id)}` : head }
   }
 
   async function command(id: string, argument: string): Promise<string> {
     const action = parseCommand(argument)
     if (action === "status") {
       const found = await resolve(id)
-      if (found === undefined) return "Compaction is off."
+      if (found === undefined) return `Compaction is off.${idleText(id, found)}`
       const chat = await reconcile(id, found, undefined, true)
-      return chat.enabled ? `${status(chat)}\n\n${await pointLine(id)}` : status(chat)
+      const [head, ...log] = status(chat).split("\n")
+      const text = [`${head}${idleText(id, found)}`, ...log].join("\n")
+      return chat.enabled ? `${text}\n\n${await pointLine(id)}` : text
     }
     return locked(id, async () => {
       const session = await ctx.session.get({ sessionID: id as ID })
       if (session.parentID !== undefined) throw new Error("Compaction can be set only in top-level chats. Expert sub-agents always get one, which cannot be changed.")
       const found = await load(id)
+      if (action === "idle on" || action === "idle off") {
+        const idle = action === "idle on"
+        await save(id, { ...(found === undefined ? emptyChat() : found), idle })
+        return idle
+          ? "Idle compaction is on for this chat and any chat it hands off to. If you leave it with a large context, it is compacted shortly before its prompt cache expires, starting after its next reply. That does not use the agent's allowance."
+          : "Idle compaction is off for this chat and any chat it hands off to."
+      }
       if (action === "off") {
-        if (found === undefined) return "Compaction is off."
+        if (found === undefined) {
+          if (!idleDefault) return "Compaction is off."
+          await save(id, { ...emptyChat(), idle: false })
+          return "Compaction stopped for this chat and any chat it hands off to."
+        }
         const current = await reconcile(id, found)
         // A staged rewind can still be undone, so what it would take back stays on record.
-        await save(id, { ...(session.revert === undefined ? current : found), enabled: false, request: null })
-        await instruct(id, disabledNote)
+        await save(id, { ...(session.revert === undefined ? current : found), enabled: false, idle: false, request: null })
+        // A chat that only ever had idle compaction has no instruction to take back.
+        if (found.enabled || found.instructionMode !== undefined) await instruct(id, disabledNote)
         return "Compaction stopped for this chat and any chat it hands off to."
       }
       const ref = await currentModel(id)
@@ -486,11 +539,16 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
 
   async function inherit(previous: string, id: string): Promise<string> {
     const from = await load(previous)
-    if (from === undefined || !from.enabled || from.child === true) return "off"
+    if (from === undefined || from.child === true) return "off"
+    const idle = from.idle === undefined ? {} : { idle: from.idle }
+    if (!from.enabled) {
+      if (from.idle !== undefined) await locked(id, () => save(id, { ...emptyChat(), ...idle }))
+      return "off"
+    }
     return locked(id, async () => {
       const ref = (await currentModel(id)) ?? (await currentModel(previous))
       const mode: "native" | "gemini" = ref !== undefined && modeOf(ref.providerID) === "harness" ? "gemini" : "native"
-      await save(id, { version: 1, enabled: true, cycle: from.cycle, remaining: from.cycle, spans: [], request: null, capture: null, notes: [], instructionMode: mode })
+      await save(id, { version: 1, enabled: true, cycle: from.cycle, remaining: from.cycle, spans: [], request: null, capture: null, notes: [], instructionMode: mode, ...idle })
       await instruct(id, noteForMode(mode, from.cycle))
       return "on"
     })
@@ -571,6 +629,7 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
         // A record its source has not been given yet is still due here. One it has been given is in the copied history.
         notes: source.notes.filter(note => note.kind !== "failed" && note.kind !== "gemini-failed" && note.kind !== "unsaved" && !gone.has(note.id)),
         ...(source.instructionMode === undefined ? {} : { instructionMode: source.instructionMode }),
+        ...(source.child === true || source.idle === undefined ? {} : { idle: source.idle }),
       }
       await save(id, next)
       if (next.enabled) await instruct(id, noteForMode(next.instructionMode ?? "native", next.remaining))
@@ -656,8 +715,8 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
   }
 
   /** Adds a compaction inside Antigravity. OpenCode's history does not show it, so the span keeps its place there. */
-  async function addHarness(id: string, chat: Chat, event: Omit<HarnessCompactionEvent, "sessionID">, place: Pick<Span, "anchorID" | "anchorCreated" | "afterID">): Promise<void> {
-    const cost = event.by !== "user" && chat.enabled && chat.remaining > 0 ? 1 : 0
+  async function addHarness(id: string, chat: Chat, event: Omit<HarnessCompactionEvent, "sessionID">, place: Pick<Span, "anchorID" | "anchorCreated" | "afterID" | "finalReply">): Promise<void> {
+    const cost = (event.by === "agent" || event.by === "auto") && chat.enabled && chat.remaining > 0 ? 1 : 0
     const spanID = `agy-${event.at}-${chat.spans.length + 1}`
     const span: Span = {
       id: spanID,
@@ -684,6 +743,8 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
   /** Antigravity compacted the chat during a turn. */
   async function harnessCompacted(event: HarnessCompactionEvent): Promise<void> {
     const id = event.sessionID
+    // `compactIdle` gets the outcome directly and records it with the last reply.
+    if (event.by === "idle") return
     await locked(id, async () => {
       const chat = await reconcile(id, (await resolve(id)) ?? emptyChat())
       await addHarness(id, chat, event, event.afterID === undefined ? {} : { afterID: event.afterID })
@@ -696,6 +757,43 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
       if (found === undefined) return
       await save(id, { ...found, notes: [...found.notes, { id: `failed-${Date.now()}`, kind: "gemini-failed" }] })
     })
+  }
+
+  /** Compacts a chat its user has left. Every condition was checked just before; only what can still change is checked again. */
+  async function compactIdle({ sessionID: id, expectedAssistantID, finalReply, providerID, modelID, latestStartAt, minTokens, harness }: IdleEntry): Promise<void> {
+    const reply = finalReply === undefined ? {} : { finalReply }
+    if (!harness) {
+      sweepIdleIntents(idleState, now())
+      const inboxID = createMessageID()
+      const intent: IdleIntent = { inboxID, expectedAssistantID, providerID, modelID, latestStartAt, ...reply, cancelled: false }
+      idleState.intents.set(id, intent)
+      try { await ctx.session.compact({ sessionID: id as ID, id: inboxID, delivery: "queue" }) }
+      catch (cause) {
+        if (idleState.intents.get(id) === intent) idleState.intents.delete(id)
+        throw cause
+      }
+      return
+    }
+    // Not through OpenCode's own compaction, which the harness can only answer with a visible refusal.
+    const previous = pendingGeminiIdle.get(id)
+    const run = (async () => {
+      if (previous !== undefined) await previous.catch(() => {})
+      const result = await compactHarnessLive(id, { focus: idleFocus, minTokens })
+      if (result.status !== "compacted") return
+      await locked(id, async () => {
+        const history = await ctx.session.context({ sessionID: id as ID })
+        // The compaction covered this reply, also when the user has come back meanwhile. A rewind past it took both away.
+        const anchor = history.find(entry => entry.id === expectedAssistantID)
+        if (anchor === undefined) return
+        const found = await resolve(id)
+        const chat = await reconcile(id, found === undefined ? emptyChat() : found, history)
+        await addHarness(id, chat, { by: "idle", covers: idleCovers, at: now(), tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter },
+          { anchorID: anchor.id, anchorCreated: Number(anchor.time.created), ...reply })
+      })
+    })()
+    pendingGeminiIdle.set(id, run)
+    try { await run }
+    finally { if (pendingGeminiIdle.get(id) === run) pendingGeminiIdle.delete(id) }
   }
 
   async function discard(path: string | null): Promise<void> {
@@ -754,65 +852,160 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
 
   /**
    * The summary for the user's own `/compact`. OpenCode adds its prompt after the plugin hooks and rejects a reply without its
-   * own headings, so its request cannot be reworded, only replaced. This one also reuses the chat's prompt cache.
+   * own headings, so its request cannot be reworded, only replaced. This one also reuses the chat's prompt cache. `onUsage`
+   * gets the first request's usage: a second one reads what the first has just cached.
    */
-  async function manualSummary(sessionID: ID): Promise<string> {
+  async function manualSummary(sessionID: ID, onUsage: (tokens: unknown) => void = () => {}): Promise<string> {
     let missing: string[] = []
+    let first = true
     for (const prompt of [() => manualPrompt, () => retryManualPrompt(missing)]) {
-      const { text } = await ctx.session.generate({ sessionID, prompt: prompt() })
+      const { text, tokens } = await ctx.session.generate({ sessionID, prompt: prompt() })
         .catch(cause => { throw new ManualCompactionError(`Nothing was compacted. The summary could not be written: ${errorText(cause)}`) })
+      if (first) onUsage(tokens)
+      first = false
       missing = incompleteSections(text)
       if (missing.length === 0) return text
     }
     throw new ManualCompactionError(`Nothing was compacted. The model's summary lacked these sections: ${missing.join(", ")}.`)
   }
 
-  /** Every compaction OpenCode runs: the agent's own, and the user's `/compact` in any chat. */
+  /** Idle compaction pays off only while the cache is warm. A provider that lost it early gets no more until the service restarts. */
+  function suspendIfCold(providerID: string, tokens: unknown): void {
+    if (!isColdCacheGenerate(tokens) || idleState.suspendedProviders.has(providerID)) return
+    idleState.suspendedProviders.add(providerID)
+    console.warn(`Idle compaction is suspended for ${providerID} until the service restarts: its prompt cache had expired earlier than expected.`)
+  }
+
+  /** Every compaction OpenCode runs: the agent's own, the plugin's while idle, and the user's `/compact` in any chat. */
   async function compacting(event: Omit<SessionCompaction, "options">): Promise<void> {
     const id = event.sessionID
-    if (modeOf(event.model.providerID) === "self") return
+    if (modeOf(event.model.providerID) === "self" && idleState.intents.get(id) === undefined && idleState.abandonedInboxIDs.size === 0) return
     await locked(id, async () => {
-      const history = await ctx.session.context({ sessionID: event.sessionID })
-      const found = await resolve(id)
-      // An earlier compaction may still be uncounted. The request belongs to this one, so it is not settled here.
-      const chat = await reconcile(id, await settle(id, found === undefined ? emptyChat() : found, history, true), history)
-      if (modeOf(event.model.providerID) === "harness") {
-        const result = await compactHarnessNow(id, { focus: idleFocus, midTurn: { by: "user", covers: userCovers, focus: agentFocus("everything so far") },
-          messages: event.messages, system: event.system, agent: event.agent, tools: event.tools })
-        // Either way the provider then refuses OpenCode's own request with the outcome, so OpenCode's history stays whole.
-        if (result === undefined) return
-        // agy settled this on the chat's last reply, so it goes when a rewind removes that reply.
-        const anchor = history.findLast(entry => entry.type === "assistant")
-        await addHarness(id, { ...chat, request: null }, { by: "user", covers: userCovers, at: Date.now(), ...result },
-          anchor === undefined ? {} : { anchorID: anchor.id, anchorCreated: Number(anchor.time.created) })
-        return
+      sweepIdleIntents(idleState, now())
+      // Pure in-memory lookup before any fallible async call so an early failure cannot fall through to OpenCode's default compaction.
+      const pendingAtStart = idleState.intents.get(id)
+      let isOurIdle: boolean | undefined = pendingAtStart !== undefined ? undefined : false
+      let matchedIdle: IdleIntent | undefined
+      const assertIdleStillValid = (idle: IdleIntent) => {
+        if (idle.cancelled) throw new ManualCompactionError("Nothing was compacted: the idle compaction was cancelled.")
+        if (now() > idle.latestStartAt) throw new ManualCompactionError("Nothing was compacted: the prompt cache deadline passed while queued.")
+        if (isProviderSuspended(event.model.providerID)) throw new ManualCompactionError("Nothing was compacted: idle compaction is suspended for this provider.")
+        if (event.model.providerID !== idle.providerID || event.model.id !== idle.modelID) {
+          throw new ManualCompactionError("Nothing was compacted: the chat's model changed while idle.")
+        }
       }
+      try {
+        const history = await ctx.session.context({ sessionID: event.sessionID })
+        const checkpoint = history.findLast(message => message.type === "compaction" && message.status === "running")
+        if (checkpoint !== undefined && consumeAbandonedInboxID(checkpoint.id)) {
+          isOurIdle = true
+          throw new ManualCompactionError("Nothing was compacted: the idle compaction expired before starting.")
+        }
+        // The user's own `/compact` has another ID, and goes ahead whatever became of the idle one.
+        const pending = idleState.intents.get(id) ?? pendingAtStart
+        if (pending !== undefined && checkpoint === undefined) {
+          isOurIdle = true
+          if (idleState.intents.get(id) === pending) idleState.intents.delete(id)
+          recordAbandonedInboxID(pending.inboxID)
+          delete pending.finalReply
+          throw new ManualCompactionError("Nothing was compacted: OpenCode's history has no entry for the idle compaction under way.")
+        }
+        if (pending !== undefined && checkpoint !== undefined) {
+          if (checkpoint.id === pending.inboxID) {
+            isOurIdle = true
+            // Keep `pending` in `idleState.intents` across async prep below so a returning user can still cancel before generation.
+            matchedIdle = pending
+          } else {
+            isOurIdle = false
+            if (idleState.intents.get(id) === pending) idleState.intents.delete(id)
+            recordAbandonedInboxID(pending.inboxID)
+            pending.cancelled = true
+            delete pending.finalReply
+          }
+        } else if (pending === undefined) {
+          isOurIdle = false
+        }
+        if (matchedIdle !== undefined) {
+          assertIdleStillValid(matchedIdle)
+          const lastAssistantIndex = history.findLastIndex(message => message.type === "assistant")
+          if (lastAssistantIndex === -1 || history[lastAssistantIndex].id !== matchedIdle.expectedAssistantID) {
+            throw new ManualCompactionError("Nothing was compacted: the chat is no longer idle.")
+          }
+          if (history.slice(lastAssistantIndex + 1).some(message => message.type === "user")) {
+            throw new ManualCompactionError("Nothing was compacted: the user returned while queued.")
+          }
+        }
+        if (modeOf(event.model.providerID) === "self") return
+        const found = await resolve(id)
+        // An earlier compaction may still be uncounted. The request belongs to this one, so it is not settled here.
+        const chat = await reconcile(id, await settle(id, found === undefined ? emptyChat() : found, history, true), history)
+        if (modeOf(event.model.providerID) === "harness") {
+          const result = await compactHarnessNow(id, { focus: idleFocus, midTurn: { by: "user", covers: userCovers, focus: agentFocus("everything so far") },
+            messages: event.messages, system: event.system, agent: event.agent, tools: event.tools })
+          // Either way the provider then refuses OpenCode's own request with the outcome, so OpenCode's history stays whole.
+          if (result === undefined) return
+          // agy settled this on the chat's last reply, so it goes when a rewind removes that reply.
+          const anchor = history.findLast(entry => entry.type === "assistant")
+          await addHarness(id, { ...chat, request: null }, { by: "user", covers: userCovers, at: now(), ...result },
+            anchor === undefined ? {} : { anchorID: anchor.id, anchorCreated: Number(anchor.time.created) })
+          return
+        }
 
-      // A summary written before later work would lose that work.
-      const request = chat.enabled && chat.request !== null && history.findLast(message => message.type === "assistant")?.id === chat.request.messageID ? chat.request : undefined
-      const overdue = request !== undefined && request.summary === null
-      const summary = request !== undefined && request.summary !== null ? request.summary : await manualSummary(event.sessionID).catch(cause => {
-        if (!overdue) throw cause
-        // Failing here would end the sub-agent's turn. OpenCode writes the summary instead.
-        console.warn(`The overdue compaction of ${id} uses OpenCode's own summary. ${errorText(cause)}`)
-        return undefined
-      })
-      const session = await ctx.session.get({ sessionID: event.sessionID })
-      const checkpoint = history.findLast(message => message.type === "compaction" && message.status === "running")
-      if (checkpoint === undefined) throw new Error("OpenCode's history has no entry for the compaction under way")
-      const number = chat.spans.length + 1
-      const messages = userMessages(history, number)
-      const files = changedFiles(history, session.location.directory)
-      const tokens = latestTokens(history)
-      const path = await writeTranscript(id, number, history)
-      const capture: Capture = { by: request === undefined ? "user" : overdue ? "auto" : "agent", at: Date.now(), tokens: tokens === undefined ? null : tokens,
-        covers: request === undefined ? userCovers : request.covers, userMessages: messages.filter(message => message.from === "user").length,
-        transcript: path, messages, files, checkpointID: checkpoint.id, mark: request === undefined ? null : request.messageID }
-      try { await save(id, { ...chat, request: null, capture }) }
-      catch (cause) { await discard(path); throw cause }
-      // Only now is it safe to replace the history. The summary covers everything, so no recent messages are kept beside
-      // it: a null keepID replaces OpenCode's.
-      if (summary !== undefined) event.result = { summary, metadata: { keepID: null, ...(request === undefined ? {} : { agentCompaction: request.messageID }) } }
+        if (checkpoint === undefined) throw new Error("OpenCode's history has no entry for the compaction under way")
+
+        // Recheck idle cancellation, deadline and suspension immediately before spending tokens on summary generation.
+        let idleFinalReply: string | undefined
+        if (matchedIdle !== undefined) {
+          assertIdleStillValid(matchedIdle)
+          idleFinalReply = matchedIdle.finalReply
+          if (idleState.intents.get(id) === matchedIdle) idleState.intents.delete(id)
+        }
+
+        // A summary written before later work would lose that work.
+        const request = matchedIdle === undefined && chat.enabled && chat.request !== null && history.findLast(message => message.type === "assistant")?.id === chat.request.messageID ? chat.request : undefined
+        const overdue = request !== undefined && request.summary === null
+        const summary = request !== undefined && request.summary !== null ? request.summary : await manualSummary(event.sessionID, tokens => { if (matchedIdle !== undefined) suspendIfCold(matchedIdle.providerID, tokens) }).catch(cause => {
+          if (!overdue) throw cause
+          // Failing here would end the sub-agent's turn. OpenCode writes the summary instead.
+          console.warn(`The overdue compaction of ${id} uses OpenCode's own summary. ${errorText(cause)}`)
+          return undefined
+        })
+        const session = await ctx.session.get({ sessionID: event.sessionID })
+        const number = chat.spans.length + 1
+        const messages = userMessages(history, number)
+        const files = changedFiles(history, session.location.directory)
+        const tokens = latestTokens(history)
+        const path = await writeTranscript(id, number, history)
+        const capture: Capture = { by: matchedIdle !== undefined ? "idle" : request === undefined ? "user" : overdue ? "auto" : "agent", at: now(), tokens: tokens === undefined ? null : tokens,
+          covers: matchedIdle !== undefined ? idleCovers : request === undefined ? userCovers : request.covers, userMessages: messages.filter(message => message.from === "user").length,
+          transcript: path, messages, files, checkpointID: checkpoint.id, mark: request === undefined ? null : request.messageID,
+          ...(idleFinalReply === undefined ? {} : { finalReply: idleFinalReply }) }
+        try { await save(id, { ...chat, request: null, capture }) }
+        catch (cause) {
+          await discard(path)
+          // OpenCode would write a summary of its own, which nobody asked for.
+          if (matchedIdle !== undefined) throw new ManualCompactionError(`Nothing was compacted. ${errorText(cause)}`)
+          throw cause
+        }
+        // Only now is it safe to replace the history. The summary covers everything, so no recent messages are kept beside
+        // it: a null keepID replaces OpenCode's.
+        if (summary !== undefined) event.result = { summary, metadata: { keepID: null, ...(request === undefined ? {} : { agentCompaction: request.messageID }) } }
+      } catch (cause) {
+        if (cause instanceof ManualCompactionError) throw cause
+        if (isOurIdle !== false) {
+          if (isOurIdle === undefined && pendingAtStart !== undefined) {
+            pendingAtStart.cancelled = true
+            delete pendingAtStart.finalReply
+          }
+          console.warn(`Idle compaction of ${id} could not complete: ${errorText(cause)}`)
+          throw new ManualCompactionError(`Nothing was compacted. ${errorText(cause)}`)
+        }
+        throw cause
+      } finally {
+        if (matchedIdle !== undefined && idleState.intents.get(id) === matchedIdle) {
+          idleState.intents.delete(id)
+        }
+      }
     })
   }
 
@@ -833,14 +1026,15 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     }
     if (note.kind === "gemini-record" || note.kind === "gemini-auto") {
       const automatic = note.kind === "gemini-auto"
+      const idle = chat.spans.at(-1)?.by === "idle"
       const total = used(chat) + chat.remaining
       const description = automatic
         ? chat.enabled
           ? `Antigravity compacted automatically · ${chat.spans.at(-1)?.over === true ? "over the allowance" : `${used(chat)} of ${total} used`}`
           : "Antigravity compacted automatically"
         : chat.enabled
-          ? `Compaction record · ${used(chat)} of ${total} used`
-          : "Compaction record · Antigravity"
+          ? `${idle ? "Compacted while idle" : "Compaction record"} · ${used(chat)} of ${total} used`
+          : idle ? "Compacted while idle" : "Compaction record · Antigravity"
       return {
         description,
         text: geminiRecord({ spans: chat.spans, enabled: chat.enabled, remaining: chat.remaining, automatic, child: chat.child }),
@@ -849,9 +1043,10 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     const stored = await ctx.storage.get(keptKey(id)) as Kept | undefined
     if (stored === undefined) throw new Error("Missing compaction message record")
     const count = stored.messages.filter(message => message.from === "user").length
+    const title = chat.spans.at(-1)?.by === "idle" ? "Compacted while idle" : "Compaction record"
     return {
       text: record({ messages: stored.messages, files: [...new Set([...stored.files, ...chat.spans.flatMap(span => span.files === undefined ? [] : span.files)])], spans: chat.spans, enabled: chat.enabled, remaining: chat.remaining, child: chat.child }),
-      description: chat.enabled ? `Compaction record · ${used(chat)} of ${used(chat) + chat.remaining} used · ${count} user messages kept` : `Compaction record · ${count} user messages kept`,
+      description: chat.enabled ? `${title} · ${used(chat)} of ${used(chat) + chat.remaining} used · ${count} user messages kept` : `${title} · ${count} user messages kept`,
     }
   }
 
@@ -862,6 +1057,13 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
    */
   async function stepping(event: Pick<SessionStep, "sessionID" | "messages">): Promise<void> {
     const id = event.sessionID
+    // Wait for any in-flight Gemini (harness) idle compaction to persist its span and note before checking `known` / `load`.
+    for (let inFlight = pendingGeminiIdle.get(id); inFlight !== undefined; inFlight = pendingGeminiIdle.get(id)) {
+      await inFlight.catch(() => {})
+      if (pendingGeminiIdle.get(id) === inFlight) break
+    }
+    // A model step means the session is active, so any queued native idle compaction must be cancelled.
+    cancelIdleIntent(id, idleState, now())
     const peek = await load(id)
     if (peek === undefined) return
     if (!peek.enabled && peek.capture === null && peek.request === null && peek.notes.length === 0 && peek.spans.length === 0) return
@@ -878,7 +1080,7 @@ export function service(ctx: Plugin.Context, transcripts: string, includedChildr
     })
   }
 
-  return { command, overview, statusRecord, state, inherit, forked, request, compactOverdue, compacting, stepping, harnessCompacted, harnessCompactionFailed }
+  return { command, overview, statusRecord, state, inherit, forked, request, compactOverdue, compacting, stepping, harnessCompacted, harnessCompactionFailed, idleEnabled, compactIdle }
 }
 
 /**

@@ -66,7 +66,10 @@ export function withOrchestration(createKeep: (extensions: readonly KeepExtensio
         if (quiet && !maintenance && !providerCapabilities(event.model.providerID).orchestration.ownsQuietFinish) return yield* endRun(ctx, event.sessionID, () => controls!.resumable(event.sessionID))
       }))
       const keep = createKeep([async runtime => {
-        controls = await setupOrchestration(runtime.ctx, runtime.store, runtime.isMaintenance)
+        controls = await setupOrchestration(runtime.ctx, runtime.store, runtime.isMaintenance, undefined, {
+          isRunning: runtime.isRunning,
+          isObserved: runtime.isObserved,
+        })
         const handoff = controls.completeHandoff
         await runtime.ctx.rpc.register(HandoffCompletion, {
           complete: async (input, { error }) => {
@@ -74,7 +77,7 @@ export function withOrchestration(createKeep: (extensions: readonly KeepExtensio
             catch (cause) { return error("refused", cause instanceof Error ? cause.message : String(cause), {}) }
           },
         })
-        return { unblocked: [orchestrationTool, leadReportTool], dispose: controls.dispose, drop: controls.drop }
+        return { unblocked: [orchestrationTool, leadReportTool], dispose: controls.dispose, drop: controls.drop, activeBranchWork: controls.hasActiveBranchWork }
       }])
       yield* fromPromise(keep).effect(ctx)
       if (controls !== undefined) yield* installPauseGate(ctx, controls)

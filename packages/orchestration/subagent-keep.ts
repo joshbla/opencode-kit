@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { MODEL_ACTIVITY_PREFIX } from "./lead-reporting.ts"
 import type { SessionContext } from "@opencode/plugin/promise/session"
-import { notifyWarmFailed, warmAllowed } from "@opencode-kit/core/capabilities"
+import { harnessBackground, notifyWarmFailed, registerActiveBranchWork, warmAllowed } from "@opencode-kit/core/capabilities"
 import { isAutomation, withKitMetadata } from "@opencode-kit/core/messages"
 import { warmingSchedule } from "@opencode-kit/core/model-policy"
 import { providerCapabilities } from "@opencode-kit/core/provider-capabilities"
@@ -10,6 +10,7 @@ import { Schema } from "effect"
 import { duration } from "@opencode-kit/elapsed-time"
 import { createOrchestrationStore, generateText, isAutomaticActivity, isMaintenanceRequest, maintenanceText, type CachePolicy, type OrchestrationStore, type Participant,
   type RefreshMethod, type StoreStorage } from "./orchestration-store.ts"
+import { backgroundWork } from "./orchestration-work.ts"
 
 export const label = "Keep-warm (OpenCode local plugin)"
 export const KEEP_PREFIX = "subagent-keep/"
@@ -328,11 +329,20 @@ export type KeepRuntime = {
   now: () => number
   /** Whether the session's latest model request was a keep-warm turn. */
   isMaintenance(sessionID: string): boolean
+  /** Whether the session has an active execution observed in this process. */
+  isRunning(sessionID: string): boolean
+  /** Whether this process has observed any run event for the session. */
+  isObserved(sessionID: string): boolean
   /** Registers a session and its ancestors as participants, re-retaining them. */
   register(sessionID: string): Promise<Participant>
 }
 /** Runs at setup in orchestration mode. `unblocked` names tools that stay usable while keep decisions are pending. */
-export type KeepExtension = (runtime: KeepRuntime) => Promise<{ unblocked?: readonly string[]; dispose?: () => void; drop?: (caller: string, sessionIDs: readonly string[]) => Promise<void> } | void>
+export type KeepExtension = (runtime: KeepRuntime) => Promise<{
+  unblocked?: readonly string[]
+  dispose?: () => void
+  drop?: (caller: string, sessionIDs: readonly string[]) => Promise<void>
+  activeBranchWork?: (sessionID: string) => Promise<boolean>
+} | void>
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -373,6 +383,7 @@ export function createSubagentKeepPlugin(now: () => number = Date.now, extension
       const tokenCache = new Map<string, number | undefined>()
       const remindedMessage = new Map<string, string>()
       let completeDropped: ((caller: string, sessionIDs: readonly string[]) => Promise<void>) | undefined
+      let activeBranchCheck: ((sessionID: string) => Promise<boolean>) | undefined
       async function activity(sessionID: string, at = now()) {
         if (store === undefined) return
         try { await store.activity(sessionID, at) } catch { warn(sessionID, "root activity") }
@@ -916,15 +927,44 @@ export function createSubagentKeepPlugin(now: () => number = Date.now, extension
       }
 
       if (store !== undefined) {
-        const runtime: KeepRuntime = { ctx, options, store, now, isMaintenance: sessionID => maintenance.has(sessionID), register }
+        const runtime: KeepRuntime = {
+          ctx, options, store, now,
+          isMaintenance: sessionID => maintenance.has(sessionID),
+          isRunning: sessionID => shared.running.has(sessionID),
+          isObserved: sessionID => observed.has(sessionID),
+          register,
+        }
         for (const extension of extensions) {
           const added = await extension(runtime)
           if (added === undefined) continue
           for (const tool of added.unblocked === undefined ? [] : added.unblocked) unblocked.add(tool)
           if (added.dispose !== undefined) disposers.push(added.dispose)
           if (added.drop !== undefined) completeDropped = added.drop
+          if (added.activeBranchWork !== undefined) activeBranchCheck = added.activeBranchWork
         }
         void migrate().catch(() => console.warn("Subagent keep-warm could not register previously kept subagents; they stay kept."))
+      }
+
+      async function fallbackActiveBranchWork(sessionID: string): Promise<boolean> {
+        if (shared.running.has(sessionID)) return true
+        const session = await ctx.session.get({ sessionID: sessionID as SessionID })
+        const time = session.time as { busy?: number; idle?: number }
+        if (!observed.has(sessionID) && time.busy !== undefined && (time.idle === undefined || time.busy > time.idle)) return true
+        const state = await load(sessionID)
+        const kept = state === undefined ? [] : state.kept.map(item => item.child)
+        const targets = new Set([sessionID, ...kept])
+        if (harnessBackground().some(item => targets.has(item.owner))) return true
+        for (const childID of kept) if (shared.running.has(childID)) return true
+        const history = await ctx.session.context({ sessionID: sessionID as SessionID })
+        return backgroundWork(sessionID, history, [], new Set()).length > 0
+      }
+
+      if (ctx.location?.directory !== undefined) {
+        disposers.push(registerActiveBranchWork(ctx.location.directory, async sessionID => {
+          if (shared.running.has(sessionID)) return true
+          if (activeBranchCheck !== undefined) return await activeBranchCheck(sessionID)
+          return await fallbackActiveBranchWork(sessionID)
+        }))
       }
 
       let ticking = false

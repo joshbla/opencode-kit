@@ -47,6 +47,7 @@ test("standalone: every slot degrades cleanly with nothing registered", async ()
   assert.equal(await peers.settleHarnessForSession("ses_1"), false)
   assert.equal(peers.requestHarnessCompaction("ses_1", compactNow.midTurn), false)
   assert.equal(await peers.compactHarnessSession("ses_1", compactNow), undefined)
+  assert.deepEqual(await peers.compactHarnessLive("ses_1", { focus: "summary" }), { status: "skipped", reason: "no-live-runtime" })
   await peers.notifyHarnessCompaction(compacted)
   await peers.notifyHarnessCompactionFailed("ses_1")
   assert.equal(peers.compactionProvider("/a"), undefined)
@@ -62,6 +63,8 @@ test("standalone: every slot degrades cleanly with nothing registered", async ()
   assert.equal(await peers.enrichReport(report), "done")
   assert.deepEqual(peers.extractEditedPaths(part("a.ts")), [])
   assert.equal(peers.registeredOpenRouterProviders("/a"), undefined)
+  assert.equal(await peers.hasActiveBranchWork("/a", "ses_1"), false)
+  assert.equal(await peers.isHandedOffSession("/a", "ses_1"), false)
 })
 
 // Each slot reports which of its registrations ("A", "B") are live.
@@ -112,6 +115,16 @@ const slots: Record<string, { add(name: string): peers.Dispose; live(): Promise<
     live: async () => (await peers.enrichReport(report)).split(" ").slice(1) },
   editExtractors: { add: name => peers.registerEditExtractor({ extract: () => [name] }), live: async () => peers.extractEditedPaths(part("x")) },
   openRouterProviders: { newestOnly: true, add: name => peers.registerOpenRouterProviders("/a", [name]), live: async () => [...(peers.registeredOpenRouterProviders("/a") ?? [])] },
+  activeBranchWork: (() => {
+    const asked: string[] = []
+    return { newestOnly: true as const, add: (name: string) => peers.registerActiveBranchWork("/a", async () => { asked.push(name); return true }),
+      live: async () => { asked.length = 0; await peers.hasActiveBranchWork("/a", "ses_1"); return [...asked] } }
+  })(),
+  handedOffSessions: (() => {
+    const asked: string[] = []
+    return { newestOnly: true as const, add: (name: string) => peers.registerHandedOffSession("/a", async () => { asked.push(name); return true }),
+      live: async () => { asked.length = 0; await peers.isHandedOffSession("/a", "ses_1"); return [...asked] } }
+  })(),
 }
 
 for (const [name, slot] of Object.entries(slots)) test(`${name}: disposal is exact and idempotent`, async () => {
@@ -232,6 +245,40 @@ test("harnessRuntime: delegates to the runtime that has the work", async () => {
   assert.deepEqual(await peers.compactHarnessSession("ses_1", compactNow), { tokensBefore: 10, tokensAfter: 1 })
   use(peers.registerHarnessRuntime(runtime({ settle: fail })))
   await assert.rejects(peers.settleHarnessForSession("ses_1"), failure)
+})
+
+test("compactHarnessLive: delegates to the runtime holding a live session and skips when none does", async () => {
+  const seen: Array<{ sessionID: string; input: peers.HarnessCompactionLive }> = []
+  use(peers.registerHarnessRuntime(runtime()))
+  use(peers.registerHarnessRuntime(runtime({
+    compactLive: async (sessionID, input) => {
+      seen.push({ sessionID, input })
+      if (sessionID === "ses_live") return { status: "compacted", tokensBefore: 120_000, tokensAfter: 25_000 }
+      if (sessionID === "ses_small") return { status: "skipped", reason: "below-threshold" }
+      return undefined
+    },
+  })))
+  use(peers.registerHarnessRuntime(runtime({
+    compactLive: async sessionID => sessionID === "ses_second" ? { status: "compacted", tokensBefore: 80_000, tokensAfter: 18_000 } : undefined,
+  })))
+
+  assert.deepEqual(
+    await peers.compactHarnessLive("ses_live", { focus: "preserve plan", minTokens: 50_000 }),
+    { status: "compacted", tokensBefore: 120_000, tokensAfter: 25_000 },
+  )
+  assert.deepEqual(seen, [{ sessionID: "ses_live", input: { focus: "preserve plan", minTokens: 50_000 } }])
+  assert.deepEqual(
+    await peers.compactHarnessLive("ses_small", { focus: "preserve plan", minTokens: 50_000 }),
+    { status: "skipped", reason: "below-threshold" },
+  )
+  assert.deepEqual(
+    await peers.compactHarnessLive("ses_second", { focus: "keep facts" }),
+    { status: "compacted", tokensBefore: 80_000, tokensAfter: 18_000 },
+  )
+  assert.deepEqual(
+    await peers.compactHarnessLive("ses_missing", { focus: "keep facts" }),
+    { status: "skipped", reason: "no-live-runtime" },
+  )
 })
 
 test("harnessRuntime: a hold releases each runtime once, also when a later one fails", () => {
@@ -461,6 +508,23 @@ test("hot-upgrade: attaches to an older pre-existing global registry missing new
     const dispose = upgraded.registerOpenRouterProviders("/legacy", ["openrouter-hot"])
     assert.deepEqual(upgraded.registeredOpenRouterProviders("/legacy"), ["openrouter-hot"])
     assert.deepEqual(peers.registeredOpenRouterProviders("/legacy"), ["openrouter-hot"])
+
+    assert.equal(await upgraded.hasActiveBranchWork("/legacy", "ses_1"), false)
+    const disposeBranch = upgraded.registerActiveBranchWork("/legacy", async sessionID => sessionID === "ses_1")
+    assert.equal(await upgraded.hasActiveBranchWork("/legacy", "ses_1"), true)
+    assert.equal(await peers.hasActiveBranchWork("/legacy", "ses_1"), true)
+    assert.equal(await peers.hasActiveBranchWork("/legacy", "ses_2"), false)
+    disposeBranch()
+    assert.equal(await upgraded.hasActiveBranchWork("/legacy", "ses_1"), false)
+
+    assert.equal(await upgraded.isHandedOffSession("/legacy", "ses_1"), false)
+    const disposeHandoff = upgraded.registerHandedOffSession("/legacy", async sessionID => sessionID === "ses_1")
+    assert.equal(await upgraded.isHandedOffSession("/legacy", "ses_1"), true)
+    assert.equal(await peers.isHandedOffSession("/legacy", "ses_1"), true)
+    assert.equal(await peers.isHandedOffSession("/legacy", "ses_2"), false)
+    disposeHandoff()
+    assert.equal(await upgraded.isHandedOffSession("/legacy", "ses_1"), false)
+
     // Existing slots created by the older version are preserved in place.
     assert.equal(host[key]?.warmGates, legacyWarmGates)
     dispose()
@@ -468,6 +532,33 @@ test("hot-upgrade: attaches to an older pre-existing global registry missing new
   } finally {
     host[key] = original
   }
+})
+
+test("activeBranchWork and handedOffSessions: scoped by resolved directory, false when unregistered, fail closed on throw", async () => {
+  assert.equal(await peers.hasActiveBranchWork("/a/b", "ses_1"), false)
+  assert.equal(await peers.isHandedOffSession("/a/b", "ses_1"), false)
+
+  use(peers.registerActiveBranchWork("/a/b", async sessionID => sessionID === "ses_busy"))
+  use(peers.registerHandedOffSession("/a/b", async sessionID => sessionID === "ses_old"))
+
+  assert.equal(await peers.hasActiveBranchWork("/a/x/../b/", "ses_busy"), true)
+  assert.equal(await peers.hasActiveBranchWork(relative(process.cwd(), "/a/b"), "ses_busy"), true)
+  assert.equal(await peers.hasActiveBranchWork("/a/b", "ses_idle"), false)
+  assert.equal(await peers.hasActiveBranchWork("/other", "ses_busy"), false)
+
+  assert.equal(await peers.isHandedOffSession("/a/x/../b/", "ses_old"), true)
+  assert.equal(await peers.isHandedOffSession(relative(process.cwd(), "/a/b"), "ses_old"), true)
+  assert.equal(await peers.isHandedOffSession("/a/b", "ses_active"), false)
+  assert.equal(await peers.isHandedOffSession("/other", "ses_old"), false)
+
+  const brokenBranch = use(peers.registerActiveBranchWork("/a/b", fail))
+  const brokenHandoff = use(peers.registerHandedOffSession("/a/b", fail))
+  assert.equal(await peers.hasActiveBranchWork("/a/b", "ses_idle"), true)
+  assert.equal(await peers.isHandedOffSession("/a/b", "ses_active"), true)
+  brokenBranch()
+  brokenHandoff()
+  assert.equal(await peers.hasActiveBranchWork("/a/b", "ses_idle"), false)
+  assert.equal(await peers.isHandedOffSession("/a/b", "ses_active"), false)
 })
 
 // Compile-time: what the plugins have today fits the slots without conversion.

@@ -17,6 +17,7 @@
     ".": "./index.ts",
     "./rpc": "./agent-compaction/rpc.ts",
     "./advice": "./agent-compaction/advice.ts",
+    "./idle": "./agent-compaction/idle.ts",
     "./point": "./agent-compaction/point.ts",
     "./checkpoint": "./context-checkpoint.ts",
     "./checkpoint-core": "./context-checkpoint-core.ts",

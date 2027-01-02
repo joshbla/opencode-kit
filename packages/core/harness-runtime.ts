@@ -1,6 +1,7 @@
 // Compatibility adapter over `core/capabilities.ts` harness runtime and compaction observer slots.
 import {
   HARNESS_MACHINE,
+  compactHarnessLive,
   compactHarnessSession,
   harnessBackground,
   harnessHandoffBlockers,
@@ -15,16 +16,19 @@ import {
   settleHarnessForSession,
   stopHarnessItem,
   type HarnessCompactionEvent,
+  type HarnessCompactionLive,
   type HarnessCompactionNow,
   type HarnessCompactionObserver,
   type HarnessCompactionRequest,
   type HarnessCompactionResult,
   type HarnessItem,
+  type HarnessLiveCompactionResult,
   type HarnessRuntime,
 } from "./capabilities.ts"
 
 export {
   HARNESS_MACHINE,
+  compactHarnessLive,
   compactHarnessSession as compactHarnessNow,
   harnessBackground,
   hasHarnessForSession,
@@ -36,11 +40,13 @@ export {
   requestHarnessCompaction,
   stopHarnessItem,
   type HarnessCompactionEvent,
+  type HarnessCompactionLive,
   type HarnessCompactionNow,
   type HarnessCompactionObserver,
   type HarnessCompactionRequest,
   type HarnessCompactionResult,
   type HarnessItem,
+  type HarnessLiveCompactionResult,
   type HarnessRuntime,
 }
 

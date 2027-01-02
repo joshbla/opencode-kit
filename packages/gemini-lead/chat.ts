@@ -324,6 +324,8 @@ export class LeadChat {
     return this.stepping || this.active || this.cancelling !== undefined || this.parked.size > 0 || this.waiting.size > 0
   }
   get lastMessageId(): string | undefined { return this.settledMessageId }
+  /** Context tokens of the latest model request observed on this live session, if any. */
+  get contextTokens(): number | undefined { return this.lastRequest?.context }
   /** Calls agy holds a receipt for, whose results have not reached it. */
   get receiptedCalls(): ReceiptedCall[] { return [...this.owed].map(([id, name]) => ({ id, name })) }
   /** Calls a Stop cut off, whose successes agy has not heard of. Complete as soon as the Stop begins, not only once it has settled. */

@@ -9,9 +9,10 @@ Requires OpenCode's `session["experimental.step"]` hook and the `experimental.co
 Disabled in top-level chats until enabled per chat with the `/compaction` command (which posts a collapsed notice without starting a model turn):
 
 - `/compaction <n>` — allows the agent to compact this chat up to `n` more times before handing off. Running it again updates the remaining allowance while keeping history. Top-level chats only.
-- `/compaction` on its own — opens a form in the chat with common allowances, off (while enabled), full status, and a field for any other number. It works in clients that cannot add arguments to a picked command, such as the iOS app, and expires after five minutes. Sub-agent chats get the status instead.
+- `/compaction` on its own — opens a form in the chat with common allowances, the idle compaction switch, off (while either is on), full status, and a field for any other number. It works in clients that cannot add arguments to a picked command, such as the iOS app, and expires after five minutes. Sub-agent chats get the status instead.
 - `/compaction status` — shows compactions used/remaining, the current model's heads-up and compaction-due sizes, and a log of prior compactions (time, size before/after, trigger, and scope).
-- `/compaction off` — disables compaction for this chat and future handoff successors (running successors keep their own setting).
+- `/compaction idle on` and `/compaction idle off` — turn [idle compaction](#idle-compaction) on or off for this chat and its future handoff successors, whatever the plugin's `idle` option says. `/compaction <n>` leaves this setting alone.
+- `/compaction off` — disables both agent-controlled and idle compaction for this chat and future handoff successors (running successors keep their own setting).
 
 Pair `/compaction <n>` with [`/handoff <n>`](../../session-handoff/README.md) for a repeating cycle where each handoff successor starts with a fresh compaction allowance. Without `/handoff`, the agent is instructed to stop at a natural point and report to the user once its compactions are exhausted.
 
@@ -23,6 +24,26 @@ Pair `/compaction <n>` with [`/handoff <n>`](../../session-handoff/README.md) fo
 - **Chat instruction:** Added when enabled, describing the feature, summary format, and initial allowance without mutating earlier prompt prefix content. Updated only on handoff, fork, or harness/native model switches.
 - **Size notes:** [Context checkpoint](../context-checkpoint/README.md) adapts its milestone notes (every 25,000 tokens plus stage transitions) to track progress against the model's [compaction point](#when-compaction-is-due): heads-up, due, overdue, and long overdue (at one third and two thirds of the gap to the working window). Once compactions are exhausted, the same stages advise handing off. Notes restart from zero after each compaction.
 - **`session_compact` tool:** Exposed in Code Mode as `session_compact({ covers, summary })` (or `{ covers }` only in Gemini/Antigravity lead chats). Passing the summary as a tool argument keeps it out of the visible chat. Calls are refused if compaction is disabled, the allowance is zero, or any of the seven required sections is missing, empty, or still contains template text.
+
+## Idle compaction
+
+Returning to a large chat after its prompt cache has expired means paying for the whole context again. With idle compaction on, a top-level chat left alone with a large context is compacted shortly before that, while the summary can still read the cache. It needs no `/compaction <n>` and never uses the agent's allowance.
+
+A chat qualifies when its turn ends with no background work, at least half of its model's [compaction point](#when-compaction-is-due) in context, and a known cache lifetime of at least 15 minutes. Times count from the end of the last reply:
+
+| Cache lifetime | Compacts after | Latest start |
+| --- | --- | --- |
+| 60 minutes (Claude) | 50 minutes | 57 minutes |
+| 30 minutes (GPT-6.3 Astra) | 20 minutes | 27 minutes |
+| 20 minutes (Gemini) | 12 minutes | 17 minutes |
+
+- **Cancelled by:** a new prompt, run or compaction. A later reply, a model switch, archiving, a handoff or turning the setting off also ends it.
+- **Postponed by:** a staged rewind, an open form or active work in the chat's branch. These are checked again every minute until the latest start; after that nothing is compacted.
+- **Sleep and restarts:** A computer that wakes after the latest start compacts nothing. Schedules survive a plugin reload but not a service restart.
+- **Last reply:** The compaction record includes the agent's last reply word for word (shortened beyond 24,000 characters), because the user's next message often answers it.
+- **Cold cache:** If a summary request of at least 50,000 tokens finds less than half of its input cached, that summary is still used, but idle compaction stops for the provider until the service restarts, with one warning in the log.
+- **If the user returns first:** A compaction still waiting behind their new turn is abandoned and shows as failed in the chat, with nothing removed. The user's own `/compact` is unaffected.
+- **Gemini lead chats:** Antigravity compacts its live session directly, so OpenCode shows no compaction. If Antigravity's process has already retired, nothing happens.
 
 ## Sub-agents
 
@@ -73,19 +94,22 @@ Outside harness-managed chats, each compaction leaves:
 - The `session.compaction` hook supplies `event.result` directly so OpenCode skips its default summary request; for manual `/compact`, the hook generates the structured summary via `ctx.session.generate`.
 - Pre-compaction captures are persisted before replacement and reconciled on the next `experimental.step`, so restarts neither drop nor double-count compactions.
 - [`orchestration`](../../orchestration/subagent-keep/README.md) snapshots outstanding background work before compaction hides history so completion and handoff guards stay accurate.
-- State lives in plugin storage under `chat/<sessionID>` and `kept/<sessionID>`.
+- State lives in plugin storage under `chat/<sessionID>` and `kept/<sessionID>`. Idle schedules live only in memory, shared by the plugin's instances; the one for the chat's folder acts.
+- An idle compaction is queued under a message ID chosen in advance. OpenCode gives the checkpoint the same ID, which tells it apart from the user's own `/compact`.
 
 ## Configuration
 
 ```json
 ["file:///path/to/packages/compaction/agent-compaction", {
   "transcripts": "/path/to/share/opencode/compaction-transcripts",
-  "agents": ["worker-a", "worker-b", "reviewer"]
+  "agents": ["worker-a", "worker-b", "reviewer"],
+  "idle": true
 }]
 ```
 
 - `transcripts` (required, absolute path): directory for archived compaction transcripts.
 - `agents` (optional array of non-empty agent names): selects which sub-agent roles receive the automatic single-compaction allowance (defaults to empty `[]`, no sub-agents included until configured).
+- `idle` (optional boolean, default `false`): turns on idle compaction in every top-level chat that has no setting of its own.
 - Set `"experimental": { "compaction_jobs": true }` in OpenCode configuration so checkpoints retain active sub-agent and background-job lists.
 
 ## Limits

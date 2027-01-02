@@ -9,15 +9,17 @@ import {
   notifyHarnessCompactionFailed,
   registerHarnessRuntime as registerHarness,
   resolveGenerateRoute,
+  type HarnessCompactionLive,
   type HarnessCompactionNow,
   type HarnessCompactionRequest,
   type HarnessCompactionResult,
+  type HarnessLiveCompactionResult,
   type StopOutcome,
 } from "@opencode-kit/core/capabilities"
 import { attachNoticeStorage, forgetNoticeSession } from "@opencode-kit/core/messages"
 import { ANTIGRAVITY_WINDOW, GEMINI_LEAD_MODEL, GEMINI_LEAD_PROVIDER } from "@opencode-kit/core/provider-capabilities"
 import type { AccountState } from "./account-watch.ts"
-import { LeadChat, type OpenMode, type Step } from "./chat.ts"
+import { CompactionError, LeadChat, type OpenMode, type Step } from "./chat.ts"
 import { draining, drainingFor, loaded, unconfirmedExits, type DrainingInstance } from "./draining.ts"
 import { readableElsewhere } from "./foreign-history.ts"
 import { newIdentity, type ChatIdentity } from "./identity.ts"
@@ -75,6 +77,32 @@ interface OpenChatOptions {
   readonly systemPrompt: string
   readonly stop: AbortSignal
   readonly due: DueCalls
+}
+
+const MODEL_VISIBLE_INPUT_TYPES = new Set(["user", "synthetic", "skill", "shell", "compaction"])
+
+/** Whether OpenCode's stored history has diverged or holds model-visible input after the last settled Gemini reply. */
+function hasUnseenLiveHistory(history: History, record: SessionRecord, own: ReadonlySet<string>): boolean {
+  if (stoppedSince(latestStop(history), record.lastStop)) return true
+  const historyIds = new Set(history.map(entry => entry.id))
+  for (const id of record.handled) {
+    if (!id.startsWith("added:") && !historyIds.has(id)) return true
+  }
+  const lastAssistantIndex = history.findLastIndex(entry => entry.type === "assistant")
+  if (lastAssistantIndex === -1) return true
+  const lastAssistant = history[lastAssistantIndex]
+  if (lastAssistant.type !== "assistant") return true
+  if (lastAssistant.model?.providerID !== undefined && lastAssistant.model.providerID !== GEMINI_LEAD_PROVIDER) return true
+  if (lastAssistant.finish === undefined || lastAssistant.finish === "tool-calls") return true
+  if (lastAssistant.content.some(part => part.type === "tool" && (part.state.status === "streaming" || part.state.status === "running"))) return true
+  for (const entry of history.slice(lastAssistantIndex + 1)) {
+    if (MODEL_VISIBLE_INPUT_TYPES.has(entry.type) && !own.has(entry.id)) return true
+  }
+  const handled = new Set(record.handled)
+  for (const entry of history.slice(0, lastAssistantIndex)) {
+    if (MODEL_VISIBLE_INPUT_TYPES.has(entry.type) && !handled.has(entry.id) && !own.has(entry.id)) return true
+  }
+  return false
 }
 
 export function createGeminiLeadPlugin({
@@ -710,9 +738,113 @@ export function createGeminiLeadPlugin({
       }
     }
 
+    /** Compacts an already-live, idle Antigravity session without spawning a retired process or touching OpenCode's compaction request. */
+    async function compactLive(id: string, input: HarnessCompactionLive): Promise<HarnessLiveCompactionResult | undefined> {
+      const sessionID = id as SessionID
+      if (manualCompactions.has(sessionID)) return { status: "skipped", reason: "compaction-in-progress" }
+      if ((activeSteps.get(sessionID) ?? 0) > 0) return { status: "skipped", reason: "busy" }
+      const lead = leads.get(sessionID)
+      if (lead === undefined) return undefined
+      if (unloading !== undefined || lifetime.signal.aborted) return { status: "skipped", reason: "unloading" }
+      if (deletedSessions.has(sessionID)) return { status: "skipped", reason: "deleted" }
+      if (retiringBySession.has(sessionID) || unconfirmedExits.has(sessionID)) return { status: "skipped", reason: "retiring" }
+      if (pendingCompactions.has(sessionID)) return { status: "skipped", reason: "compaction-pending" }
+      if (!isIdle(sessionID, lead) || lead.hasDeferred || lead.chat.held
+        || lead.chat.receiptedCalls.length > 0 || lead.chat.unheardCalls.length > 0) {
+        return { status: "skipped", reason: "busy" }
+      }
+      if (isAccountStale(lead)) return { status: "skipped", reason: "account-switched" }
+      const initialTokens = lead.chat.contextTokens
+      if (initialTokens === undefined || initialTokens <= 0) return { status: "skipped", reason: "no-usage" }
+      if (input.minTokens !== undefined && initialTokens < input.minTokens) return { status: "skipped", reason: "below-threshold" }
+
+      let finishWork!: () => void
+      const settled = new Promise<void>(resolve => { finishWork = resolve })
+      manualCompactions.set(sessionID, settled)
+      activeSteps.set(sessionID, (activeSteps.get(sessionID) ?? 0) + 1)
+      clearTimer(lead)
+      try {
+        await lead.saving
+        if (monitor !== undefined) {
+          let state: AccountState
+          try { state = await monitor.current() }
+          catch (error) {
+            console.warn(`Gemini lead: idle compaction of ${sessionID} skipped because account check failed (${String(error)})`)
+            return { status: "skipped", reason: "account-check-failed" }
+          }
+          if (lifetime.signal.aborted) return { status: "skipped", reason: "unloading" }
+          activeAccount = state
+        }
+        const record = lead.record ?? await records.get(sessionID)
+        if (record === undefined || record.checkpoints.length === 0) return { status: "skipped", reason: "no-record" }
+        if (record.status !== "idle" || record.acpSessionID !== lead.chat.sessionId) return { status: "skipped", reason: "not-idle" }
+        if ((record.receipted?.length ?? 0) > 0 || (record.unheard?.length ?? 0) > 0) return { status: "skipped", reason: "busy" }
+
+        const currentAccount = activeAccount?.kind === "signed-in" ? activeAccount.account : undefined
+        if (isAccountStale(lead)
+          || (currentAccount !== undefined && record.account !== undefined && record.account !== currentAccount)
+          || (lead.account !== undefined && record.account !== undefined && lead.account !== record.account)) {
+          return { status: "skipped", reason: "account-switched" }
+        }
+
+        let session: SessionInfo
+        try { session = await ctx.session.get({ sessionID }) }
+        catch (error) {
+          console.warn(`Gemini lead: idle compaction of ${sessionID} skipped because session could not be read (${String(error)})`)
+          return { status: "skipped", reason: "session-unavailable" }
+        }
+        if (!sameDirectory(lead.chat.directory, session.location.directory)) return { status: "skipped", reason: "directory-changed" }
+        if (session.model?.providerID !== undefined && session.model.providerID !== GEMINI_LEAD_PROVIDER) return { status: "skipped", reason: "provider-changed" }
+
+        let history: History
+        try { history = await ctx.session.context({ sessionID }) }
+        catch (error) {
+          console.warn(`Gemini lead: idle compaction of ${sessionID} skipped because history could not be read (${String(error)})`)
+          return { status: "skipped", reason: "history-unavailable" }
+        }
+        if (hasUnseenLiveHistory(history, record, lead.own)) return { status: "skipped", reason: "unseen-history" }
+
+        if (leads.get(sessionID) !== lead || unloading !== undefined || lifetime.signal.aborted || deletedSessions.has(sessionID)) {
+          return { status: "skipped", reason: "unloading" }
+        }
+        if (lead.retiring || !lead.chat.alive || lead.chat.busy || lead.chat.held || lead.hasDeferred
+          || (pendingApprovals.get(sessionID) ?? 0) > 0 || inboxes.hasWaiting(sessionID) || pendingCompactions.has(sessionID)
+          || lead.chat.receiptedCalls.length > 0 || lead.chat.unheardCalls.length > 0 || (activeSteps.get(sessionID) ?? 0) !== 1) {
+          return { status: "skipped", reason: "busy" }
+        }
+        if (isAccountStale(lead)) return { status: "skipped", reason: "account-switched" }
+        const liveTokens = lead.chat.contextTokens
+        if (liveTokens === undefined || liveTokens <= 0) return { status: "skipped", reason: "no-usage" }
+        if (input.minTokens !== undefined && liveTokens < input.minTokens) return { status: "skipped", reason: "below-threshold" }
+
+        const { messageId, ...sizes } = await lead.chat.compactNow(input.focus)
+        if (messageId !== undefined) {
+          // The compaction belongs to the last reply from here on: a rewind that keeps the reply keeps it, an earlier one does not.
+          const currentRecord = lead.record ?? record
+          await save(lead, sessionID, {
+            ...currentRecord,
+            checkpoints: currentRecord.checkpoints.map(({ hash, ...rest }, index) =>
+              index === currentRecord.checkpoints.length - 1 ? { hash, messageId } : { hash, ...rest },
+            ),
+            lastSettledMessageId: messageId,
+          }).catch(() => console.warn(`Gemini lead: could not save the idle compaction of ${sessionID}`))
+        }
+        return { status: "compacted", ...sizes }
+      } catch (error) {
+        console.warn(`Gemini lead: idle compaction of ${sessionID} did not compact: ${compactionFailure(error)}`)
+        const busy = error instanceof CompactionError && error.logged === "the chat was still working"
+        return { status: "skipped", reason: busy ? "busy" : "compaction-failed" }
+      } finally {
+        if (manualCompactions.get(sessionID) === settled) manualCompactions.delete(sessionID)
+        stepEnded(sessionID)
+        finishWork()
+      }
+    }
+
     const unregisterHarness = registerHarness({
       requestCompaction,
       compactNow,
+      compactLive,
       owns: (sessionID, session) => leads.has(sessionID)
         || retiringBySession.has(sessionID)
         || unconfirmedExits.has(sessionID)

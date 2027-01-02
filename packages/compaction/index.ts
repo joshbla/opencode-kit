@@ -1,5 +1,6 @@
 export * as rpc from "./agent-compaction/rpc.ts"
 export * as advice from "./agent-compaction/advice.ts"
+export * as idle from "./agent-compaction/idle.ts"
 export * as point from "./agent-compaction/point.ts"
 export * as compaction from "./agent-compaction/compaction.ts"
 export * as summary from "./agent-compaction/summary.ts"

@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { randomUUID } from "node:crypto"
 import type { SessionContext, SessionIdleBackground } from "@opencode/plugin/promise/session"
 import type { Info } from "@opencode/plugin/promise/tool"
-import { runResumePreflights } from "@opencode-kit/core/capabilities"
+import { harnessBackground, runResumePreflights } from "@opencode-kit/core/capabilities"
 import { isAutomation, withKitMetadata } from "@opencode-kit/core/messages"
 import { NO_RUN_REPORT, resumedReport, runReportText } from "@opencode-kit/core/orchestration-reports"
 import { providerCapabilities } from "@opencode-kit/core/provider-capabilities"
@@ -67,6 +67,8 @@ export type OrchestrationControls = {
   reportBoundary(sessionID: string, messages: SessionContext["messages"]): Promise<boolean>
   /** Whether input admitted while a gated step settles may run at once: not for a paused or completed task, whose held input stays parked. */
   resumable(sessionID: string): Promise<boolean>
+  /** Whether this session has running/uncertain execution, active/running descendants, uncollected background work, or pending reports. */
+  hasActiveBranchWork(sessionID: string): Promise<boolean>
   dispose(): void
 }
 
@@ -120,7 +122,8 @@ function directed(action: "steer" | "resume", caller: string, target: string): M
 }
 
 export async function setupOrchestration(ctx: Plugin.Context, store: OrchestrationStore,
-  isMaintenance: (sessionID: string) => boolean, executionOwner: string = shared.owner): Promise<OrchestrationControls> {
+  isMaintenance: (sessionID: string) => boolean, executionOwner: string = shared.owner,
+  runtimeState?: { isRunning?: (sessionID: string) => boolean; isObserved?: (sessionID: string) => boolean }): Promise<OrchestrationControls> {
   const lifetime = new AbortController()
   const reportKey = (id: string) => `${REPORT_PREFIX}${id}`
   const executionKey = (id: string) => `${EXECUTION_PREFIX}${id}`
@@ -309,6 +312,55 @@ export async function setupOrchestration(ctx: Plugin.Context, store: Orchestrati
   async function background(sessionID: string, history: History, completed: ReadonlySet<string>) {
     const saved = await ctx.storage.get(`${BACKGROUND_PREFIX}${sessionID}`) as SessionIdleBackground[] | undefined
     return backgroundWork(sessionID, history, saved === undefined ? [] : saved, completed)
+  }
+
+  /** Whether a session is actively executing or has unconfirmed post-restart busy state.
+   * Unlike `executionState`, a normal idle chat with no execution record and no open `time.busy` returns false. */
+  async function isRunningOrUncertain(id: string): Promise<boolean> {
+    if (runtimeState?.isRunning?.(id) === true) return true
+    const fact = executionFact(await ctx.storage.get(executionKey(id)))
+    if (fact?.state === "running" && fact.owner === executionOwner) return true
+    const session = await getSession(id)
+    const time = session.time as { busy?: number; idle?: number }
+    if (fact?.state === "running" && (time.idle === undefined || time.idle < fact.at)) return true
+    const busyWithoutIdle = time.busy !== undefined && (time.idle === undefined || time.busy > time.idle)
+    if (busyWithoutIdle && (fact === undefined || fact.at < time.busy! || runtimeState?.isObserved?.(id) !== true)) return true
+    return false
+  }
+
+  async function hasActiveBranchWork(sessionID: string): Promise<boolean> {
+    if (await isRunningOrUncertain(sessionID)) return true
+    const participant = await store.get(sessionID)
+    const descendants = participant === undefined ? [] : await store.descendants(sessionID)
+    if (descendants.some(child => child.task === "active")) return true
+    for (const pending of recovering.values()) {
+      if (pending.parentID === sessionID || pending.rootID === sessionID) return true
+    }
+    const targetIDs = [sessionID, ...descendants.map(child => child.sessionID)]
+    const targetSet = new Set(targetIDs)
+    if (harnessBackground().some(item => targetSet.has(item.owner))) return true
+    const completed = participant === undefined ? new Set<string>() : await completedIn(participant.rootID)
+    // Check root's own reports and history first.
+    if (await ctx.storage.get(reportKey(sessionID)) !== undefined) return true
+    if (await leadReporting.pending(sessionID)) return true
+    if ((await ctx.storage.scan({ prefix: `${AUTO_REPORT_PREFIX}${sessionID}/` })).entries.length > 0) return true
+    const rootHistory = await ctx.session.context({ sessionID: sessionID as SessionID })
+    if ((await background(sessionID, rootHistory, completed)).length > 0) return true
+    if (descendants.length === 0) return false
+    // Completed descendants already passed completion blockers; skip full history loads unless
+    // storage still holds a saved background snapshot for them.
+    const descendantActive = await Promise.all(descendants.map(async child => {
+      const id = child.sessionID
+      if (await isRunningOrUncertain(id)) return true
+      if (await ctx.storage.get(reportKey(id)) !== undefined) return true
+      if (await leadReporting.pending(id)) return true
+      if ((await ctx.storage.scan({ prefix: `${AUTO_REPORT_PREFIX}${id}/` })).entries.length > 0) return true
+      const saved = await ctx.storage.get(`${BACKGROUND_PREFIX}${id}`) as SessionIdleBackground[] | undefined
+      if (saved === undefined || saved.length === 0) return false
+      const history = await ctx.session.context({ sessionID: id as SessionID })
+      return backgroundWork(id, history, saved, completed).length > 0
+    }))
+    return descendantActive.some(Boolean)
   }
 
   async function completionBlockers(caller: string, targets: readonly Participant[]): Promise<string[]> {
@@ -543,6 +595,7 @@ export async function setupOrchestration(ctx: Plugin.Context, store: Orchestrati
       const item = await store.get(sessionID)
       return item === undefined || (item.task !== "completed" && item.control === "running")
     },
+    hasActiveBranchWork,
     dispose: () => lifetime.abort(),
   }
 

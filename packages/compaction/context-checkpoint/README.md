@@ -22,7 +22,7 @@ Output-token-limit continuations can detect crossings from truncated response us
 
 ## Integration with agent-controlled compaction
 
-When [agent-controlled compaction](../agent-compaction/README.md) is enabled for a chat, size notes switch from the one-third handoff advisory to compaction-stage guidance (`heads-up`, `due`, `overdue`, `long overdue`) anchored to that plugin's [compaction point](../agent-compaction/README.md#when-compaction-is-due). Notes restart from zero after each compaction (and after rewinds that undo a compaction).
+When [agent-controlled compaction](../agent-compaction/README.md) is enabled for a chat, size notes switch from the one-third handoff advisory to compaction-stage guidance (`heads-up`, `due`, `overdue`, `long overdue`) anchored to that plugin's [compaction point](../agent-compaction/README.md#when-compaction-is-due). In every root chat, and in sub-agents with their own compaction, notes restart from zero after each compaction (and after rewinds that undo one), whether the agent, the user or idle compaction started it.
 
 For qualifying sub-agents with one built-in compaction, reaching the `long overdue` stage triggers an automatic last-resort compaction request at the next tool completion; the note is saved only if compaction is declined.
 
@@ -38,7 +38,7 @@ Enable direct-parent notifications with `"notifyParent": true`:
 
 - State is stored in OpenCode plugin KV storage under `checkpoint/<sessionID>` (v4 schema, auto-migrating v1–v3 records) and `checkpoint-parent/<childID>`.
 - Pre-allocated message IDs make native `session.synthetic` admission idempotent across retries and restarts.
-- Compaction drops any unsaved pending note while preserving saved milestones (except when agent-controlled compaction resets milestones for a new cycle).
+- Compaction drops any unsaved pending note when it starts. Once it has completed, the chat's next request also resets the saved milestones for a new cycle of notes; a failed compaction leaves them as they were.
 - Storage or catalog lookup failures fail open and warn once per session without logging transcripts or secrets.
 
 ## Configuration
