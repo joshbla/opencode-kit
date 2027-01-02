@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/rules",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Compiler that assembles layered instruction files into one AGENTS.md, with unified diffs.",
   "license": "MIT",
   "repository": {
@@ -28,6 +28,6 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0"
+    "@opencode-kit/core": "0.1.0"
   }
 }

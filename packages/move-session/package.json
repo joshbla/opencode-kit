@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/move-session",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugin that adds /move to move a conversation to another project folder.",
   "license": "MIT",
   "repository": {
@@ -25,7 +25,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/core": "0.1.0",
     "@opencode/plugin": "2.7.0"
   }
 }

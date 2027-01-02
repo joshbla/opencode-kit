@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/mcp-plugins",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugins that improve how agents work with MCP servers.",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/core": "0.1.0",
     "@opencode/plugin": "2.7.0"
   }
 }

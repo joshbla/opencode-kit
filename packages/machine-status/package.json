@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/machine-status",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Command that prints a snapshot of machine load and process memory.",
   "license": "MIT",
   "repository": {
@@ -29,6 +29,6 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/machine-guard": "0.0.0"
+    "@opencode-kit/machine-guard": "0.0.1"
   }
 }

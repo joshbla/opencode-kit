@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/compaction",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugins for agent-controlled context compaction and context-size checkpoints.",
   "license": "MIT",
   "repository": {
@@ -38,8 +38,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0",
-    "@opencode-kit/orchestration": "0.0.0",
+    "@opencode-kit/core": "0.1.0",
+    "@opencode-kit/orchestration": "0.0.1",
     "@opencode/plugin": "2.7.0"
   }
 }
