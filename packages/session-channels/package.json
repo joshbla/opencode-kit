@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/session-channels",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugin that lets agents in user-connected chats exchange messages.",
   "license": "MIT",
   "repository": {
@@ -34,7 +34,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0",
+    "@opencode-kit/core": "0.1.0",
     "@opencode/plugin": "2.7.0",
     "effect": "4.1.0"
   }

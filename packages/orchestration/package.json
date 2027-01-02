@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/orchestration",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugins for sub-agent lifecycle management, cancellation and change reporting.",
   "license": "MIT",
   "repository": {
@@ -39,8 +39,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0",
-    "@opencode-kit/elapsed-time": "0.0.0",
+    "@opencode-kit/core": "0.1.0",
+    "@opencode-kit/elapsed-time": "0.1.0",
     "@opencode/plugin": "2.7.0",
     "effect": "4.1.0"
   }

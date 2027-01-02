@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/session-handoff",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "OpenCode plugin that hands long-running work from one top-level chat to a fresh one.",
   "license": "MIT",
   "repository": {
@@ -33,9 +33,9 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/compaction": "0.0.0",
-    "@opencode-kit/core": "0.0.0",
-    "@opencode-kit/orchestration": "0.0.0",
+    "@opencode-kit/compaction": "0.0.1",
+    "@opencode-kit/core": "0.1.0",
+    "@opencode-kit/orchestration": "0.0.1",
     "@opencode/plugin": "2.7.0",
     "effect": "4.1.0"
   }

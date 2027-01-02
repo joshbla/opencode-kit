@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/v2-harness",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Disposable, isolated OpenCode server harness for testing plugins.",
   "license": "MIT",
   "repository": {
@@ -29,6 +29,6 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/core": "0.0.0"
+    "@opencode-kit/core": "0.1.0"
   }
 }

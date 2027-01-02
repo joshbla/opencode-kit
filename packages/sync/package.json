@@ -1,6 +1,6 @@
 {
   "name": "@opencode-kit/sync",
-  "version": "0.0.0",
+  "version": "0.0.1",
   "description": "Declarative setup, drift checking and fleet deployment for OpenCode machine configurations.",
   "license": "MIT",
   "repository": {
@@ -52,12 +52,12 @@
     "access": "public"
   },
   "dependencies": {
-    "@opencode-kit/context-gauge": "0.0.0",
-    "@opencode-kit/core": "0.0.0",
-    "@opencode-kit/machine-guard": "0.0.0",
-    "@opencode-kit/media": "0.0.0",
+    "@opencode-kit/context-gauge": "0.0.1",
+    "@opencode-kit/core": "0.1.0",
+    "@opencode-kit/machine-guard": "0.0.1",
+    "@opencode-kit/media": "0.0.1",
     "@opencode-kit/remote-run": "0.0.0",
-    "@opencode-kit/rules": "0.0.0",
-    "@opencode-kit/v2-harness": "0.0.0"
+    "@opencode-kit/rules": "0.0.1",
+    "@opencode-kit/v2-harness": "0.0.1"
   }
 }
