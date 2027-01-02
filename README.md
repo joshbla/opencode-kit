@@ -111,7 +111,7 @@ npx opencode-playwright-cli --help
 | [`@opencode-kit/cache-miss`](packages/cache-miss/README.md) | OpenCode plugin that notes in the chat when a model request loses its prompt cache, with the likely cause. |
 | [`@opencode-kit/done`](packages/done/README.md) | OpenCode plugin that adds /done to wrap up a session's work, processes and records before it is closed. |
 | [`@opencode-kit/efficiency`](packages/efficiency/README.md) | OpenCode plugin that lets agents log inefficiencies and reviews them once enough build up. |
-| [`@opencode-kit/elapsed-time`](packages/elapsed-time/README.md) | OpenCode plugin that tells the agent how much time has passed when the user returns after a pause. |
+| [`@opencode-kit/elapsed-time`](packages/elapsed-time/README.md) | OpenCode plugin that adds a local timestamp to each user message in model requests and notes long pauses between turns. |
 | [`@opencode-kit/instruction-dedup`](packages/instruction-dedup/README.md) | OpenCode plugin that removes duplicate instruction files and MCP guidance from model requests. |
 | [`@opencode-kit/machine-guard`](packages/machine-guard/README.md) | OpenCode plugins that watch machine load and track which agent owns each running process. |
 | [`@opencode-kit/mcp-plugins`](packages/mcp-plugins/README.md) | OpenCode plugins that improve how agents work with MCP servers. |

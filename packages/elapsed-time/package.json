@@ -1,7 +1,7 @@
 {
   "name": "@opencode-kit/elapsed-time",
   "version": "0.0.0",
-  "description": "OpenCode plugin that tells the agent how much time has passed when the user returns after a pause.",
+  "description": "OpenCode plugin that gives the agent the local time of each user message and notes how long a pause lasted.",
   "license": "MIT",
   "repository": {
     "type": "git",
